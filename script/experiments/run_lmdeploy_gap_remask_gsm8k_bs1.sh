@@ -1,0 +1,62 @@
+#!/bin/bash
+#SBATCH -A MST114566
+#SBATCH -J lmdeploy_gap_gsm8k
+#SBATCH -p normal,normal2
+#SBATCH --nodes=1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=12
+#SBATCH --time=12:00:00
+#SBATCH -o /work/leotsia0416/projects/SDAR/logs/lmdeploy_gap_gsm8k_%j.out
+#SBATCH -e /work/leotsia0416/projects/SDAR/logs/lmdeploy_gap_gsm8k_%j.err
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=leotsia.ee13@nycu.edu.tw
+
+set -euo pipefail
+
+REPO_ROOT="${SDAR_REPO_ROOT:-/work/leotsia0416/projects/SDAR}"
+MODEL_PATH="${MODEL_PATH:-${REPO_ROOT}/checkpoint/training_173120/checkpoint-250}"
+MODEL_NAME="${MODEL_NAME:-training_173120-checkpoint-250}"
+RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
+JOB_TAG="${SLURM_JOB_ID:-local}"
+OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/outputs/eval-lmdeploy-gap-remask-gsm8k-bs1/${RUN_STAMP}_job${JOB_TAG}}"
+INFER_BATCH_SIZE="${SDAR_INFER_BATCH_SIZE:-1}"
+
+TRACE_PATH="${OUT_ROOT}/remask_trace.jsonl"
+STEP_TRACE_PATH="${OUT_ROOT}/remask_step_trace.jsonl"
+
+mkdir -p "${OUT_ROOT}"
+rm -f "${TRACE_PATH}" "${STEP_TRACE_PATH}"
+
+echo "repo_root=${REPO_ROOT}" >&2
+echo "model_path=${MODEL_PATH}" >&2
+echo "model_name=${MODEL_NAME}" >&2
+echo "out_root=${OUT_ROOT}" >&2
+echo "slurm_job_id=${SLURM_JOB_ID:-local}" >&2
+
+SDAR_REPO_ROOT="${REPO_ROOT}" \
+SDAR_MODEL_PATH="${MODEL_PATH}" \
+SDAR_MODEL_NAME="${MODEL_NAME}" \
+SDAR_EVAL_CONFIG="configs/eval_sdar_lmdeploy_gap_remask.py" \
+SDAR_EVAL_SCOPE="gsm8k" \
+SDAR_EVAL_GPUS=1 \
+SDAR_LMDEPLOY_TP=1 \
+SDAR_BLOCK_LENGTH="${SDAR_BLOCK_LENGTH:-4}" \
+SDAR_INFER_BATCH_SIZE="${INFER_BATCH_SIZE}" \
+SDAR_MAX_NEW_TOKENS="${SDAR_MAX_NEW_TOKENS:-1536}" \
+SDAR_WORK_DIR="${OUT_ROOT}" \
+SDAR_RUN_NAME="lmdeploy_gap_${MODEL_NAME}_gsm8k_bs${INFER_BATCH_SIZE}_rt${SDAR_REMASK_THRESHOLD:-0.90}_start${SDAR_REMASK_START_TOKENS:-128}" \
+SDAR_CONFIDENCE_THRESHOLD="${SDAR_CONFIDENCE_THRESHOLD:-0.95}" \
+SDAR_REMASK_THRESHOLD="${SDAR_REMASK_THRESHOLD:-0.90}" \
+SDAR_REMASK_START_TOKENS="${SDAR_REMASK_START_TOKENS:-128}" \
+SDAR_COMMIT_WINDOW_BLOCKS="${SDAR_COMMIT_WINDOW_BLOCKS:-4}" \
+SDAR_COMMIT_BUDGET_TOKENS="${SDAR_COMMIT_BUDGET_TOKENS:-4}" \
+SDAR_REPAIR_WINDOW_BLOCKS="${SDAR_REPAIR_WINDOW_BLOCKS:-8}" \
+SDAR_MAX_REPAIR_TOKENS="${SDAR_MAX_REPAIR_TOKENS:-3}" \
+SDAR_NET_GROWTH_TOKENS="${SDAR_NET_GROWTH_TOKENS:-1}" \
+SDAR_POLICY_TEMPERATURE="${SDAR_POLICY_TEMPERATURE:-0.0}" \
+SDAR_TEMPERATURE="${SDAR_TEMPERATURE:-0.0}" \
+SDAR_TOP_P="${SDAR_TOP_P:-1.0}" \
+SDAR_TOP_K="${SDAR_TOP_K:-1}" \
+SDAR_LMDEPLOY_REMASK_TRACE_PATH="${TRACE_PATH}" \
+SDAR_LMDEPLOY_REMASK_STEP_TRACE_PATH="${STEP_TRACE_PATH}" \
+bash "${REPO_ROOT}/script/test.sh"

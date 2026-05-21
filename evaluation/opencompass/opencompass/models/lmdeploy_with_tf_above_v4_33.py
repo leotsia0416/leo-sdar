@@ -1,5 +1,6 @@
 # flake8: noqa
 # yapf: disable
+from collections.abc import Iterable
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -17,6 +18,56 @@ try:
     from lmdeploy import pipeline, PytorchEngineConfig, GenerationConfig
 except ImportError:
     pipeline, PytorchEngineConfig, GenerationConfig = None, None, None
+
+
+def _patch_sdar_aux_head_weight_loading():
+    from lmdeploy.pytorch.models.sdar import SDARForCausalLM
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+
+    if getattr(SDARForCausalLM, '_sdar_aux_head_ignore_patched', False):
+        return
+
+    def load_weights(self, weights: Iterable[tuple[str, object]]):
+        stacked_params_mapping = [
+            ('.qkv_proj', '.q_proj', 'q'),
+            ('.qkv_proj', '.k_proj', 'k'),
+            ('.qkv_proj', '.v_proj', 'v'),
+            ('.gate_up_proj', '.gate_proj', 0),
+            ('.gate_up_proj', '.up_proj', 1),
+        ]
+        ignored_prefixes = (
+            'gap_remask_head.',
+            'remask_value_head.',
+        )
+
+        params_dict = dict(self.named_parameters())
+        for name, loaded_weight in weights:
+            if 'rotary_emb.inv_freq' in name:
+                continue
+            if 'rotary_emb.cos_cached' in name or 'rotary_emb.sin_cached' in name:
+                continue
+            if self.config.tie_word_embeddings and 'lm_head.weight' in name:
+                continue
+            if name.startswith(ignored_prefixes):
+                continue
+
+            for param_name, weight_name, shard_id in stacked_params_mapping:
+                if weight_name not in name:
+                    continue
+                mapped_name = name.replace(weight_name, param_name)
+                if mapped_name not in params_dict:
+                    break
+                param = params_dict[mapped_name]
+                load_weight(param, loaded_weight, shard_id=shard_id)
+                break
+            else:
+                if name not in params_dict:
+                    continue
+                param = params_dict[name]
+                load_weight(param, loaded_weight)
+
+    SDARForCausalLM.load_weights = load_weights
+    SDARForCausalLM._sdar_aux_head_ignore_patched = True
 
 
 class LMDeploywithChatTemplate(BaseModel):
@@ -55,6 +106,8 @@ class LMDeploywithChatTemplate(BaseModel):
             self.logger.info('shutdown ray instance to avoid "Calling ray.init() again" error.')
             ray.shutdown()
 
+        _patch_sdar_aux_head_weight_loading()
+
         tp = added_model_kwargs.pop("tp")
         dtype = added_model_kwargs.pop("dtype", "auto")
         cache_max_entry_count = added_model_kwargs.pop("cache_max_entry_count", 0.6)
@@ -63,7 +116,7 @@ class LMDeploywithChatTemplate(BaseModel):
         dllm_unmasking_strategy = added_model_kwargs.pop("dllm_unmasking_strategy")
         dllm_confidence_threshold = added_model_kwargs.pop("dllm_confidence_threshold", 0.9)
         max_prefill_token_num = added_model_kwargs.pop("max_prefill_token_num", 4096)
-        backend_config_kwargs = dict(
+        backend_config = PytorchEngineConfig(
             tp=tp,
             dtype=dtype,
             max_prefill_token_num=max_prefill_token_num,
@@ -73,8 +126,6 @@ class LMDeploywithChatTemplate(BaseModel):
             dllm_unmasking_strategy=dllm_unmasking_strategy,
             dllm_confidence_threshold=dllm_confidence_threshold,
         )
-        backend_config_kwargs.update(added_model_kwargs)
-        backend_config = PytorchEngineConfig(**backend_config_kwargs)
         self.logger.info('Backend Config of LMDeploy: ')
         self.logger.info(backend_config)
         self.pipe = pipeline(path, backend_config=backend_config)

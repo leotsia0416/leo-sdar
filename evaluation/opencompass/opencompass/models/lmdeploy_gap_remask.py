@@ -23,10 +23,15 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
         record = dict(
             batch_size=len(inputs),
             max_out_len=max_out_len,
-            gap_remask_threshold=os.getenv('SDAR_LMDEPLOY_GAP_REMASK_THRESHOLD', ''),
-            gap_remask_start_block=os.getenv('SDAR_LMDEPLOY_GAP_REMASK_START_BLOCK', ''),
-            gap_remask_interval_blocks=os.getenv('SDAR_LMDEPLOY_GAP_REMASK_INTERVAL_BLOCKS', ''),
-            gap_remask_max_tokens_per_block=os.getenv('SDAR_LMDEPLOY_GAP_REMASK_MAX_TOKENS_PER_BLOCK', ''),
+            commit_threshold=os.getenv('SDAR_LMDEPLOY_COMMIT_THRESHOLD', ''),
+            repair_threshold=os.getenv('SDAR_LMDEPLOY_REPAIR_THRESHOLD', ''),
+            commit_window_blocks=os.getenv('SDAR_LMDEPLOY_COMMIT_WINDOW_BLOCKS', ''),
+            commit_budget_tokens=os.getenv('SDAR_LMDEPLOY_COMMIT_BUDGET_TOKENS', ''),
+            repair_window_blocks=os.getenv('SDAR_LMDEPLOY_REPAIR_WINDOW_BLOCKS', ''),
+            max_repair_tokens=os.getenv('SDAR_LMDEPLOY_MAX_REPAIR_TOKENS', ''),
+            net_growth_tokens=os.getenv('SDAR_LMDEPLOY_NET_GROWTH_TOKENS', ''),
+            policy_temperature=os.getenv('SDAR_LMDEPLOY_POLICY_TEMPERATURE', ''),
+            repair_start_block=os.getenv('SDAR_LMDEPLOY_REPAIR_START_BLOCK', ''),
             gap_remask_head_loaded=gap_remask_head_loaded(),
             steps_with_remask=trace['steps_with_remask'],
             total_remasked_tokens=trace['total_remasked_tokens'],
@@ -49,17 +54,44 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
 
     def _load_model(self, path: str, added_model_kwargs: dict = dict()):
         added_model_kwargs = added_model_kwargs.copy()
-        os.environ['SDAR_LMDEPLOY_GAP_REMASK_THRESHOLD'] = str(
-            added_model_kwargs.pop('gap_remask_threshold', 0.5)
+        os.environ['SDAR_LMDEPLOY_COMMIT_THRESHOLD'] = str(
+            added_model_kwargs.pop(
+                'commit_threshold',
+                added_model_kwargs.get('dllm_confidence_threshold', 0.95),
+            )
         )
-        os.environ['SDAR_LMDEPLOY_GAP_REMASK_INTERVAL_BLOCKS'] = str(
-            added_model_kwargs.pop('gap_remask_interval_blocks', 1)
+        os.environ['SDAR_LMDEPLOY_REPAIR_THRESHOLD'] = str(
+            added_model_kwargs.pop(
+                'repair_threshold',
+                added_model_kwargs.pop('gap_remask_threshold', 0.5),
+            )
         )
-        os.environ['SDAR_LMDEPLOY_GAP_REMASK_START_BLOCK'] = str(
-            added_model_kwargs.pop('gap_remask_start_block', 0)
+        os.environ['SDAR_LMDEPLOY_COMMIT_WINDOW_BLOCKS'] = str(
+            added_model_kwargs.pop('commit_window_blocks', 4)
         )
-        os.environ['SDAR_LMDEPLOY_GAP_REMASK_MAX_TOKENS_PER_BLOCK'] = str(
-            added_model_kwargs.pop('gap_remask_max_tokens_per_block', 0)
+        os.environ['SDAR_LMDEPLOY_COMMIT_BUDGET_TOKENS'] = str(
+            added_model_kwargs.pop('commit_budget_tokens', 4)
+        )
+        os.environ['SDAR_LMDEPLOY_REPAIR_WINDOW_BLOCKS'] = str(
+            added_model_kwargs.pop('repair_window_blocks', 8)
+        )
+        os.environ['SDAR_LMDEPLOY_MAX_REPAIR_TOKENS'] = str(
+            added_model_kwargs.pop('max_repair_tokens', 3)
+        )
+        os.environ['SDAR_LMDEPLOY_NET_GROWTH_TOKENS'] = str(
+            added_model_kwargs.pop('net_growth_tokens', 1)
+        )
+        os.environ['SDAR_LMDEPLOY_POLICY_TEMPERATURE'] = str(
+            added_model_kwargs.pop(
+                'policy_temperature',
+                added_model_kwargs.get('temperature', 0.0),
+            )
+        )
+        os.environ['SDAR_LMDEPLOY_REPAIR_START_BLOCK'] = str(
+            added_model_kwargs.pop(
+                'repair_start_block',
+                added_model_kwargs.pop('gap_remask_start_block', 0),
+            )
         )
         added_model_kwargs['dllm_unmasking_strategy'] = GAP_REMASK_STRATEGY
         apply_gap_remask_patch()
@@ -71,7 +103,8 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
 
     def generate(self, inputs, max_out_len, stopping_criteria=[], **kwargs):
         reset_remask_trace()
-        if os.getenv('SDAR_LMDEPLOY_GAP_REMASK_DEBUG', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+        debug_flag = os.getenv('SDAR_LMDEPLOY_GAP_REMASK_DEBUG', '').strip().lower()
+        if debug_flag in {'1', 'true', 'yes', 'on'}:
             prompt_lens = [len(str(item)) for item in inputs]
             self.logger.info(
                 'GAP remask generate begin: batch=%d max_out_len=%s prompt_chars_min=%s prompt_chars_max=%s',
@@ -81,7 +114,12 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
                 max(prompt_lens) if prompt_lens else 0,
             )
             start = time.time()
-            outputs = super().generate(inputs, max_out_len, stopping_criteria=stopping_criteria, **kwargs)
+            outputs = super().generate(
+                inputs,
+                max_out_len,
+                stopping_criteria=stopping_criteria,
+                **kwargs,
+            )
             self._append_remask_trace(inputs, outputs, max_out_len)
             trace = get_remask_trace()
             self.logger.info(
@@ -95,6 +133,11 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
                 trace['total_remasked_tokens'],
             )
             return outputs
-        outputs = super().generate(inputs, max_out_len, stopping_criteria=stopping_criteria, **kwargs)
+        outputs = super().generate(
+            inputs,
+            max_out_len,
+            stopping_criteria=stopping_criteria,
+            **kwargs,
+        )
         self._append_remask_trace(inputs, outputs, max_out_len)
         return outputs
