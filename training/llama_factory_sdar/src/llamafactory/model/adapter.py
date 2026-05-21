@@ -93,6 +93,7 @@ def _setup_freeze_tuning(
 
     hidden_modules = set()
     non_hidden_modules = set()
+    top_level_modules = set()
     for name, _ in model.named_parameters():
         if ".0." in name:
             hidden_modules.add(name.split(".0.")[-1].split(".")[0])
@@ -101,6 +102,7 @@ def _setup_freeze_tuning(
 
         if re.search(r"\.\d+\.", name) is None:
             non_hidden_modules.add(name.split(".")[-2])  # remove weight/bias
+            top_level_modules.add(name.split(".")[0])
 
     trainable_layers = []
     for module_name in finetuning_args.freeze_trainable_modules:
@@ -114,9 +116,11 @@ def _setup_freeze_tuning(
 
     if finetuning_args.freeze_extra_modules:
         for module_name in finetuning_args.freeze_extra_modules:
-            if module_name not in non_hidden_modules:
+            if module_name not in non_hidden_modules and module_name not in top_level_modules:
                 raise ValueError(
-                    "Module {} is not found, please choose from {}".format(module_name, ", ".join(non_hidden_modules))
+                    "Module {} is not found, please choose from {}".format(
+                        module_name, ", ".join(sorted(non_hidden_modules | top_level_modules))
+                    )
                 )
 
             trainable_layers.append(module_name)

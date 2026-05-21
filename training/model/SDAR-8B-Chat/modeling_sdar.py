@@ -1361,6 +1361,11 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             if getattr(self.config, "gap_enable", False):
                 proposal_logits = self.lm_head(hidden_states).float()
                 proposal_ids = proposal_logits.argmax(dim=-1)
+                proposal_target_probs = (
+                    proposal_logits.softmax(dim=-1)
+                    .gather(-1, labels[training_batch["logits_to_keep_half"]].unsqueeze(-1))
+                    .squeeze(-1)
+                )
                 proposal_scores = (
                     proposal_logits.gather(-1, proposal_ids.unsqueeze(-1)).squeeze(-1)
                     - torch.logsumexp(proposal_logits, dim=-1)
@@ -1373,6 +1378,7 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                     p_mask=training_batch["p_mask"],
                     proposal_ids=proposal_ids,
                     proposal_scores=proposal_scores,
+                    proposal_target_probs=proposal_target_probs,
                     remask_logits=remask_logits,
                     mask_token_id=self.config.mask_token_id,
                     reveal_ratio=getattr(self.config, "gap_reveal_ratio", 0.25),
@@ -1380,6 +1386,9 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                     remask_threshold=getattr(self.config, "gap_remask_threshold", 0.5),
                     remask_loss_weight=getattr(self.config, "gap_remask_loss_weight", 1.0),
                     remask_default_p_mask=getattr(self.config, "gap_remask_default_p_mask", 1.0),
+                    block_size=self.config.block_size,
+                    supervision_mode=getattr(self.config, "gap_remask_supervision", "hard_mismatch"),
+                    label_epsilon=float(getattr(self.config, "gap_remask_label_epsilon", 0.05)),
                 )
                 proj_concat_inputs_ids, proj_concat_position_ids, proj_flex_attention_mask_3d, proj_logits_to_keep_half, proj_logits_to_keep, _ = self.build_bd_training_inputs(
                     inputs_ids=input_ids,

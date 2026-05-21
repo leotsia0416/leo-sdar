@@ -212,12 +212,34 @@ TRAIN_GAP_REMASK_THRESHOLD="${TRAIN_GAP_REMASK_THRESHOLD:-$(yaml_get gap_remask_
 TRAIN_GAP_REMASK_WINDOW_BLOCKS="${TRAIN_GAP_REMASK_WINDOW_BLOCKS:-$(yaml_get_optional gap_remask_window_blocks)}"
 TRAIN_GAP_REMASK_WINDOW_BLOCKS="${TRAIN_GAP_REMASK_WINDOW_BLOCKS:-3}"
 TRAIN_GAP_REMASK_LOSS_WEIGHT="${TRAIN_GAP_REMASK_LOSS_WEIGHT:-$(yaml_get gap_remask_loss_weight)}"
+TRAIN_GAP_REMASK_SUPERVISION="${TRAIN_GAP_REMASK_SUPERVISION:-$(yaml_get_optional gap_remask_supervision)}"
+TRAIN_GAP_REMASK_LABEL_EPSILON="${TRAIN_GAP_REMASK_LABEL_EPSILON:-$(yaml_get_optional gap_remask_label_epsilon)}"
 TRAIN_GAP_GLOBAL_LOSS_WEIGHT="${TRAIN_GAP_GLOBAL_LOSS_WEIGHT:-$(yaml_get gap_global_loss_weight)}"
 TRAIN_GAP_DIFFUSION_LOSS_WEIGHT="${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT:-$(yaml_get gap_diffusion_loss_weight)}"
 TRAIN_GAP_REMASK_DEFAULT_P_MASK="${TRAIN_GAP_REMASK_DEFAULT_P_MASK:-$(yaml_get gap_remask_default_p_mask)}"
 TRAIN_GAP_GRPO_LOSS_WEIGHT="${TRAIN_GAP_GRPO_LOSS_WEIGHT:-$(yaml_get gap_grpo_loss_weight)}"
 TRAIN_GAP_GRPO_ACTION_GRANULARITY="${TRAIN_GAP_GRPO_ACTION_GRANULARITY:-$(yaml_get_optional gap_grpo_action_granularity)}"
 TRAIN_GAP_GRPO_ACTION_GRANULARITY="${TRAIN_GAP_GRPO_ACTION_GRANULARITY:-threshold}"
+TRAIN_GAP_GRPO_IGNORE_ROLLOUT_CONFIDENCE="${TRAIN_GAP_GRPO_IGNORE_ROLLOUT_CONFIDENCE:-$(yaml_get_optional gap_grpo_ignore_rollout_confidence)}"
+TRAIN_GAP_GRPO_IGNORE_ROLLOUT_CONFIDENCE="${TRAIN_GAP_GRPO_IGNORE_ROLLOUT_CONFIDENCE:-false}"
+TRAIN_GAP_GRPO_INCLUDE_NOOP_ACTION="${TRAIN_GAP_GRPO_INCLUDE_NOOP_ACTION:-$(yaml_get_optional gap_grpo_include_noop_action)}"
+TRAIN_GAP_GRPO_INCLUDE_NOOP_ACTION="${TRAIN_GAP_GRPO_INCLUDE_NOOP_ACTION:-true}"
+TRAIN_GAP_GRPO_JOINT_PROGRESS_REPAIR="${TRAIN_GAP_GRPO_JOINT_PROGRESS_REPAIR:-$(yaml_get_optional gap_grpo_joint_progress_repair)}"
+TRAIN_GAP_GRPO_JOINT_PROGRESS_REPAIR="${TRAIN_GAP_GRPO_JOINT_PROGRESS_REPAIR:-false}"
+TRAIN_GAP_GRPO_COMMIT_WINDOW_BLOCKS="${TRAIN_GAP_GRPO_COMMIT_WINDOW_BLOCKS:-$(yaml_get_optional gap_grpo_commit_window_blocks)}"
+TRAIN_GAP_GRPO_COMMIT_WINDOW_BLOCKS="${TRAIN_GAP_GRPO_COMMIT_WINDOW_BLOCKS:-4}"
+TRAIN_GAP_GRPO_COMMIT_BUDGET_TOKENS="${TRAIN_GAP_GRPO_COMMIT_BUDGET_TOKENS:-$(yaml_get_optional gap_grpo_commit_budget_tokens)}"
+TRAIN_GAP_GRPO_COMMIT_BUDGET_TOKENS="${TRAIN_GAP_GRPO_COMMIT_BUDGET_TOKENS:-12}"
+TRAIN_GAP_GRPO_REPAIR_WINDOW_BLOCKS="${TRAIN_GAP_GRPO_REPAIR_WINDOW_BLOCKS:-$(yaml_get_optional gap_grpo_repair_window_blocks)}"
+TRAIN_GAP_GRPO_REPAIR_WINDOW_BLOCKS="${TRAIN_GAP_GRPO_REPAIR_WINDOW_BLOCKS:-12}"
+TRAIN_GAP_GRPO_MAX_REPAIR_TOKENS="${TRAIN_GAP_GRPO_MAX_REPAIR_TOKENS:-$(yaml_get_optional gap_grpo_max_repair_tokens)}"
+TRAIN_GAP_GRPO_MAX_REPAIR_TOKENS="${TRAIN_GAP_GRPO_MAX_REPAIR_TOKENS:-8}"
+TRAIN_GAP_GRPO_NET_GROWTH_TOKENS="${TRAIN_GAP_GRPO_NET_GROWTH_TOKENS:-$(yaml_get_optional gap_grpo_net_growth_tokens)}"
+TRAIN_GAP_GRPO_NET_GROWTH_TOKENS="${TRAIN_GAP_GRPO_NET_GROWTH_TOKENS:-1}"
+TRAIN_GAP_GRPO_USE_REPAIR_ADVANTAGE="${TRAIN_GAP_GRPO_USE_REPAIR_ADVANTAGE:-$(yaml_get_optional gap_grpo_use_repair_advantage)}"
+TRAIN_GAP_GRPO_USE_REPAIR_ADVANTAGE="${TRAIN_GAP_GRPO_USE_REPAIR_ADVANTAGE:-false}"
+TRAIN_GAP_GRPO_REPAIR_ADVANTAGE_NORMALIZE="${TRAIN_GAP_GRPO_REPAIR_ADVANTAGE_NORMALIZE:-$(yaml_get_optional gap_grpo_repair_advantage_normalize)}"
+TRAIN_GAP_GRPO_REPAIR_ADVANTAGE_NORMALIZE="${TRAIN_GAP_GRPO_REPAIR_ADVANTAGE_NORMALIZE:-true}"
 TRAIN_GAP_GRPO_NUM_SAMPLES="${TRAIN_GAP_GRPO_NUM_SAMPLES:-$(yaml_get gap_grpo_num_samples)}"
 TRAIN_GAP_GRPO_NUM_PARENTS="${TRAIN_GAP_GRPO_NUM_PARENTS:-$(yaml_get_optional gap_grpo_num_parents)}"
 TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS="${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS:-$(yaml_get gap_grpo_min_visible_blocks)}"
@@ -245,6 +267,18 @@ TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE="${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE:-$(yaml
 TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE="${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE:-$(yaml_get gap_grpo_initial_rollout_temperature)}"
 TRAIN_GAP_GRPO_ROLLOUT_TOP_K="${TRAIN_GAP_GRPO_ROLLOUT_TOP_K:-$(yaml_get gap_grpo_rollout_top_k)}"
 TRAIN_GAP_GRPO_ROLLOUT_TOP_P="${TRAIN_GAP_GRPO_ROLLOUT_TOP_P:-$(yaml_get gap_grpo_rollout_top_p)}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_REWARD_MODE="${TRAIN_GAP_GRPO_COUNTERFACTUAL_REWARD_MODE:-$(yaml_get_optional gap_grpo_counterfactual_reward_mode)}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_REWARD_MODE="${TRAIN_GAP_GRPO_COUNTERFACTUAL_REWARD_MODE:-repair_utility}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_CORRECTNESS_WEIGHT="${TRAIN_GAP_GRPO_COUNTERFACTUAL_CORRECTNESS_WEIGHT:-$(yaml_get_optional gap_grpo_counterfactual_correctness_weight)}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_CORRECTNESS_WEIGHT="${TRAIN_GAP_GRPO_COUNTERFACTUAL_CORRECTNESS_WEIGHT:-0.5}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_SPAN_COST_WEIGHT="${TRAIN_GAP_GRPO_COUNTERFACTUAL_SPAN_COST_WEIGHT:-$(yaml_get_optional gap_grpo_counterfactual_span_cost_weight)}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_SPAN_COST_WEIGHT="${TRAIN_GAP_GRPO_COUNTERFACTUAL_SPAN_COST_WEIGHT:-0.03}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_EDIT_COST_WEIGHT="${TRAIN_GAP_GRPO_COUNTERFACTUAL_EDIT_COST_WEIGHT:-$(yaml_get_optional gap_grpo_counterfactual_edit_cost_weight)}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_EDIT_COST_WEIGHT="${TRAIN_GAP_GRPO_COUNTERFACTUAL_EDIT_COST_WEIGHT:-0.03}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_MATH_BONUS="${TRAIN_GAP_GRPO_COUNTERFACTUAL_MATH_BONUS:-$(yaml_get_optional gap_grpo_counterfactual_math_bonus)}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_MATH_BONUS="${TRAIN_GAP_GRPO_COUNTERFACTUAL_MATH_BONUS:-0.15}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_NORMALIZE_BY_SPAN="${TRAIN_GAP_GRPO_COUNTERFACTUAL_NORMALIZE_BY_SPAN:-$(yaml_get_optional gap_grpo_counterfactual_normalize_by_span)}"
+TRAIN_GAP_GRPO_COUNTERFACTUAL_NORMALIZE_BY_SPAN="${TRAIN_GAP_GRPO_COUNTERFACTUAL_NORMALIZE_BY_SPAN:-false}"
 TRAIN_DISABLE_GRADIENT_CHECKPOINTING="${TRAIN_DISABLE_GRADIENT_CHECKPOINTING:-$(yaml_get disable_gradient_checkpointing)}"
 TRAIN_GRADIENT_CHECKPOINTING="${TRAIN_GRADIENT_CHECKPOINTING:-$(yaml_get gradient_checkpointing)}"
 TRAIN_USE_REENTRANT_GC="${TRAIN_USE_REENTRANT_GC:-$(yaml_get use_reentrant_gc)}"
@@ -490,7 +524,8 @@ if [[ "${USE_FORMAT_ALIGN_DATASET}" == "true" ]]; then
 fi
 
 sed -e '/^launcher_[^:]*:/d' -e '/^run_root:/d' "${CONFIG_FILE}" | sed "s/%j/${job_id}/g" > "${TMP_CONFIG_FILE}"
-python - "${TMP_CONFIG_FILE}" "${SAVE_STEPS}" "${TRAIN_HEAD_ONLY}" "${HEAD_ONLY_TRAINABLE_MODULES}" "${TRAIN_DATASET}" "${TRAIN_TOKENIZED_PATH}" "${TRAIN_RUN_NAME_BASE}" "${TRAIN_MIX_STRATEGY}" "${TRAIN_INTERLEAVE_PROBS}" "${TRAIN_GAP_TRAINING_MODE}" "${TRAIN_GAP_ROLLOUT_STEPS}" "${TRAIN_GAP_ROLLOUT_STRATEGY}" "${TRAIN_GAP_ROLLOUT_CONFIDENCE_THRESHOLD}" "${TRAIN_ROLLOUT_SCOPE}" "${TRAIN_GAP_REVEAL_RATIO}" "${TRAIN_GAP_MIN_REVEAL_TOKENS}" "${TRAIN_GAP_REMASK_THRESHOLD}" "${TRAIN_GAP_REMASK_WINDOW_BLOCKS}" "${TRAIN_GAP_REMASK_LOSS_WEIGHT}" "${TRAIN_GAP_GLOBAL_LOSS_WEIGHT}" "${TRAIN_GAP_REMASK_DEFAULT_P_MASK}" "${TRAIN_GAP_GRPO_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_ACTION_GRANULARITY}" "${TRAIN_GAP_GRPO_NUM_SAMPLES}" "${TRAIN_GAP_GRPO_NUM_PARENTS}" "${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_FIXED_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS}" "${TRAIN_GAP_GRPO_CLIP_EPS}" "${TRAIN_GAP_GRPO_ENTROPY_COEF}" "${TRAIN_GAP_GRPO_REMASK_PENALTY}" "${TRAIN_GAP_GRPO_ADVANTAGE_EPS}" "${TRAIN_GAP_GRPO_SAMPLE_PROB_EPS}" "${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_FORMAT_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" "${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" "${TRAIN_GRADIENT_CHECKPOINTING}" "${TRAIN_USE_REENTRANT_GC}" "${TRAIN_GRADIENT_CHECKPOINTING_KWARGS}" "${TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE}" "${TRAIN_GRADIENT_ACCUMULATION_STEPS}" "${TRAIN_MODEL_PATH}" "${TRAIN_RESUME_FROM_CHECKPOINT}" "${TRAIN_LEARNING_RATE}" "${TRAIN_NUM_TRAIN_EPOCHS}" "${TRAIN_CUTOFF_LEN}" "${TRAIN_OVERWRITE_CACHE}" "${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_MIXED_TERMINAL_FILTER}" "${TRAIN_GAP_GRPO_CORRECT_THRESHOLD}" "${TRAIN_GAP_GRPO_MIN_CORRECT_COUNT}" "${TRAIN_GAP_GRPO_MAX_CORRECT_COUNT}" <<'PY'
+python - "${TMP_CONFIG_FILE}" "${SAVE_STEPS}" "${TRAIN_HEAD_ONLY}" "${HEAD_ONLY_TRAINABLE_MODULES}" "${TRAIN_DATASET}" "${TRAIN_TOKENIZED_PATH}" "${TRAIN_RUN_NAME_BASE}" "${TRAIN_MIX_STRATEGY}" "${TRAIN_INTERLEAVE_PROBS}" "${TRAIN_GAP_TRAINING_MODE}" "${TRAIN_GAP_ROLLOUT_STEPS}" "${TRAIN_GAP_ROLLOUT_STRATEGY}" "${TRAIN_GAP_ROLLOUT_CONFIDENCE_THRESHOLD}" "${TRAIN_ROLLOUT_SCOPE}" "${TRAIN_GAP_REVEAL_RATIO}" "${TRAIN_GAP_MIN_REVEAL_TOKENS}" "${TRAIN_GAP_REMASK_THRESHOLD}" "${TRAIN_GAP_REMASK_WINDOW_BLOCKS}" "${TRAIN_GAP_REMASK_LOSS_WEIGHT}" "${TRAIN_GAP_GLOBAL_LOSS_WEIGHT}" "${TRAIN_GAP_REMASK_DEFAULT_P_MASK}" "${TRAIN_GAP_GRPO_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_ACTION_GRANULARITY}" "${TRAIN_GAP_GRPO_IGNORE_ROLLOUT_CONFIDENCE}" "${TRAIN_GAP_GRPO_INCLUDE_NOOP_ACTION}" "${TRAIN_GAP_GRPO_JOINT_PROGRESS_REPAIR}" "${TRAIN_GAP_GRPO_COMMIT_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_COMMIT_BUDGET_TOKENS}" "${TRAIN_GAP_GRPO_REPAIR_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_MAX_REPAIR_TOKENS}" "${TRAIN_GAP_GRPO_NET_GROWTH_TOKENS}" "${TRAIN_GAP_GRPO_USE_REPAIR_ADVANTAGE}" "${TRAIN_GAP_GRPO_REPAIR_ADVANTAGE_NORMALIZE}" "${TRAIN_GAP_GRPO_NUM_SAMPLES}" "${TRAIN_GAP_GRPO_NUM_PARENTS}" "${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_FIXED_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS}" "${TRAIN_GAP_GRPO_CLIP_EPS}" "${TRAIN_GAP_GRPO_ENTROPY_COEF}" "${TRAIN_GAP_GRPO_REMASK_PENALTY}" "${TRAIN_GAP_GRPO_ADVANTAGE_EPS}" "${TRAIN_GAP_GRPO_SAMPLE_PROB_EPS}" "${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_FORMAT_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" "${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" "${TRAIN_GRADIENT_CHECKPOINTING}" "${TRAIN_USE_REENTRANT_GC}" "${TRAIN_GRADIENT_CHECKPOINTING_KWARGS}" "${TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE}" "${TRAIN_GRADIENT_ACCUMULATION_STEPS}" "${TRAIN_MODEL_PATH}" "${TRAIN_RESUME_FROM_CHECKPOINT}" "${TRAIN_LEARNING_RATE}" "${TRAIN_NUM_TRAIN_EPOCHS}" "${TRAIN_CUTOFF_LEN}" "${TRAIN_OVERWRITE_CACHE}" "${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_MIXED_TERMINAL_FILTER}" "${TRAIN_GAP_GRPO_CORRECT_THRESHOLD}" "${TRAIN_GAP_GRPO_MIN_CORRECT_COUNT}" "${TRAIN_GAP_GRPO_MAX_CORRECT_COUNT}" "${TRAIN_GAP_REMASK_SUPERVISION}" "${TRAIN_GAP_REMASK_LABEL_EPSILON}" <<'PY'
+import os
 import pathlib
 import re
 import sys
@@ -518,41 +553,53 @@ train_gap_global_loss_weight = sys.argv[20]
 train_gap_remask_default_p_mask = sys.argv[21]
 train_gap_grpo_loss_weight = sys.argv[22]
 train_gap_grpo_action_granularity = sys.argv[23]
-train_gap_grpo_num_samples = sys.argv[24]
-train_gap_grpo_num_parents = sys.argv[25]
-train_gap_grpo_min_visible_blocks = sys.argv[26]
-train_gap_grpo_fixed_visible_blocks = sys.argv[27]
-train_gap_grpo_candidate_window_blocks = sys.argv[28]
-train_gap_grpo_diverse_rollbacks = sys.argv[29]
-train_gap_grpo_clip_eps = sys.argv[30]
-train_gap_grpo_entropy_coef = sys.argv[31]
-train_gap_grpo_remask_penalty = sys.argv[32]
-train_gap_grpo_advantage_eps = sys.argv[33]
-train_gap_grpo_sample_prob_eps = sys.argv[34]
-train_gap_grpo_dense_reward_weight = sys.argv[35]
-train_gap_grpo_terminal_reward_weight = sys.argv[36]
-train_gap_grpo_format_reward_weight = sys.argv[37]
-train_gap_grpo_rollout_temperature = sys.argv[38]
-train_gap_grpo_initial_rollout_temperature = sys.argv[39]
-train_gap_grpo_rollout_top_k = sys.argv[40]
-train_gap_grpo_rollout_top_p = sys.argv[41]
-train_disable_gradient_checkpointing = sys.argv[42]
-train_gradient_checkpointing = sys.argv[43]
-train_use_reentrant_gc = sys.argv[44]
-train_gradient_checkpointing_kwargs = sys.argv[45]
-train_per_device_train_batch_size = sys.argv[46]
-train_gradient_accumulation_steps = sys.argv[47]
-train_model_path = sys.argv[48]
-train_resume_from_checkpoint = sys.argv[49]
-train_learning_rate = sys.argv[50]
-train_num_train_epochs = sys.argv[51]
-train_cutoff_len = sys.argv[52]
-train_overwrite_cache = sys.argv[53]
-train_gap_diffusion_loss_weight = sys.argv[54]
-train_gap_grpo_mixed_terminal_filter = sys.argv[55]
-train_gap_grpo_correct_threshold = sys.argv[56]
-train_gap_grpo_min_correct_count = sys.argv[57]
-train_gap_grpo_max_correct_count = sys.argv[58]
+train_gap_grpo_ignore_rollout_confidence = sys.argv[24]
+train_gap_grpo_include_noop_action = sys.argv[25]
+train_gap_grpo_joint_progress_repair = sys.argv[26]
+train_gap_grpo_commit_window_blocks = sys.argv[27]
+train_gap_grpo_commit_budget_tokens = sys.argv[28]
+train_gap_grpo_repair_window_blocks = sys.argv[29]
+train_gap_grpo_max_repair_tokens = sys.argv[30]
+train_gap_grpo_net_growth_tokens = sys.argv[31]
+train_gap_grpo_use_repair_advantage = sys.argv[32]
+train_gap_grpo_repair_advantage_normalize = sys.argv[33]
+train_gap_grpo_num_samples = sys.argv[34]
+train_gap_grpo_num_parents = sys.argv[35]
+train_gap_grpo_min_visible_blocks = sys.argv[36]
+train_gap_grpo_fixed_visible_blocks = sys.argv[37]
+train_gap_grpo_candidate_window_blocks = sys.argv[38]
+train_gap_grpo_diverse_rollbacks = sys.argv[39]
+train_gap_grpo_clip_eps = sys.argv[40]
+train_gap_grpo_entropy_coef = sys.argv[41]
+train_gap_grpo_remask_penalty = sys.argv[42]
+train_gap_grpo_advantage_eps = sys.argv[43]
+train_gap_grpo_sample_prob_eps = sys.argv[44]
+train_gap_grpo_dense_reward_weight = sys.argv[45]
+train_gap_grpo_terminal_reward_weight = sys.argv[46]
+train_gap_grpo_format_reward_weight = sys.argv[47]
+train_gap_grpo_rollout_temperature = sys.argv[48]
+train_gap_grpo_initial_rollout_temperature = sys.argv[49]
+train_gap_grpo_rollout_top_k = sys.argv[50]
+train_gap_grpo_rollout_top_p = sys.argv[51]
+train_disable_gradient_checkpointing = sys.argv[52]
+train_gradient_checkpointing = sys.argv[53]
+train_use_reentrant_gc = sys.argv[54]
+train_gradient_checkpointing_kwargs = sys.argv[55]
+train_per_device_train_batch_size = sys.argv[56]
+train_gradient_accumulation_steps = sys.argv[57]
+train_model_path = sys.argv[58]
+train_resume_from_checkpoint = sys.argv[59]
+train_learning_rate = sys.argv[60]
+train_num_train_epochs = sys.argv[61]
+train_cutoff_len = sys.argv[62]
+train_overwrite_cache = sys.argv[63]
+train_gap_diffusion_loss_weight = sys.argv[64]
+train_gap_grpo_mixed_terminal_filter = sys.argv[65]
+train_gap_grpo_correct_threshold = sys.argv[66]
+train_gap_grpo_min_correct_count = sys.argv[67]
+train_gap_grpo_max_correct_count = sys.argv[68]
+train_gap_remask_supervision = sys.argv[69]
+train_gap_remask_label_epsilon = sys.argv[70]
 text = config_path.read_text()
 
 
@@ -586,11 +633,23 @@ updated = set_key(updated, "gap_min_reveal_tokens", train_gap_min_reveal_tokens)
 updated = set_key(updated, "gap_remask_threshold", train_gap_remask_threshold)
 updated = set_key(updated, "gap_remask_window_blocks", train_gap_remask_window_blocks)
 updated = set_key(updated, "gap_remask_loss_weight", train_gap_remask_loss_weight)
+updated = set_key(updated, "gap_remask_supervision", train_gap_remask_supervision if train_gap_remask_supervision else "null")
+updated = set_key(updated, "gap_remask_label_epsilon", train_gap_remask_label_epsilon if train_gap_remask_label_epsilon else "null")
 updated = set_key(updated, "gap_global_loss_weight", train_gap_global_loss_weight)
 updated = set_key(updated, "gap_diffusion_loss_weight", train_gap_diffusion_loss_weight)
 updated = set_key(updated, "gap_remask_default_p_mask", train_gap_remask_default_p_mask)
 updated = set_key(updated, "gap_grpo_loss_weight", train_gap_grpo_loss_weight)
 updated = set_key(updated, "gap_grpo_action_granularity", train_gap_grpo_action_granularity)
+updated = set_key(updated, "gap_grpo_ignore_rollout_confidence", train_gap_grpo_ignore_rollout_confidence)
+updated = set_key(updated, "gap_grpo_include_noop_action", train_gap_grpo_include_noop_action)
+updated = set_key(updated, "gap_grpo_joint_progress_repair", train_gap_grpo_joint_progress_repair)
+updated = set_key(updated, "gap_grpo_commit_window_blocks", train_gap_grpo_commit_window_blocks)
+updated = set_key(updated, "gap_grpo_commit_budget_tokens", train_gap_grpo_commit_budget_tokens)
+updated = set_key(updated, "gap_grpo_repair_window_blocks", train_gap_grpo_repair_window_blocks)
+updated = set_key(updated, "gap_grpo_max_repair_tokens", train_gap_grpo_max_repair_tokens)
+updated = set_key(updated, "gap_grpo_net_growth_tokens", train_gap_grpo_net_growth_tokens)
+updated = set_key(updated, "gap_grpo_use_repair_advantage", train_gap_grpo_use_repair_advantage)
+updated = set_key(updated, "gap_grpo_repair_advantage_normalize", train_gap_grpo_repair_advantage_normalize)
 updated = set_key(updated, "gap_grpo_num_samples", train_gap_grpo_num_samples)
 updated = set_key(
     updated,
@@ -644,6 +703,36 @@ updated = set_key(
     updated,
     "gap_grpo_rollout_top_p",
     train_gap_grpo_rollout_top_p if train_gap_grpo_rollout_top_p else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_counterfactual_reward_mode",
+    os.environ.get("TRAIN_GAP_GRPO_COUNTERFACTUAL_REWARD_MODE", "repair_utility"),
+)
+updated = set_key(
+    updated,
+    "gap_grpo_counterfactual_correctness_weight",
+    os.environ.get("TRAIN_GAP_GRPO_COUNTERFACTUAL_CORRECTNESS_WEIGHT", "0.5"),
+)
+updated = set_key(
+    updated,
+    "gap_grpo_counterfactual_span_cost_weight",
+    os.environ.get("TRAIN_GAP_GRPO_COUNTERFACTUAL_SPAN_COST_WEIGHT", "0.03"),
+)
+updated = set_key(
+    updated,
+    "gap_grpo_counterfactual_edit_cost_weight",
+    os.environ.get("TRAIN_GAP_GRPO_COUNTERFACTUAL_EDIT_COST_WEIGHT", "0.03"),
+)
+updated = set_key(
+    updated,
+    "gap_grpo_counterfactual_math_bonus",
+    os.environ.get("TRAIN_GAP_GRPO_COUNTERFACTUAL_MATH_BONUS", "0.15"),
+)
+updated = set_key(
+    updated,
+    "gap_grpo_counterfactual_normalize_by_span",
+    os.environ.get("TRAIN_GAP_GRPO_COUNTERFACTUAL_NORMALIZE_BY_SPAN", "false"),
 )
 updated = set_key(updated, "disable_gradient_checkpointing", train_disable_gradient_checkpointing)
 updated = set_key(updated, "gradient_checkpointing", train_gradient_checkpointing)
@@ -716,11 +805,22 @@ if [[ -n "${SDAR_GAP_REMASK_THRESHOLD_SCHEDULE:-}" ]]; then
     echo "GAP remask threshold schedule: ${SDAR_GAP_REMASK_THRESHOLD_SCHEDULE}" >&2
 fi
 echo "GAP remask loss weight: ${TRAIN_GAP_REMASK_LOSS_WEIGHT}" >&2
+echo "GAP remask supervision: ${TRAIN_GAP_REMASK_SUPERVISION}" >&2
+echo "GAP remask label epsilon: ${TRAIN_GAP_REMASK_LABEL_EPSILON}" >&2
 echo "GAP global loss weight: ${TRAIN_GAP_GLOBAL_LOSS_WEIGHT}" >&2
 echo "GAP diffusion loss weight: ${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT}" >&2
 echo "GAP remask default p_mask: ${TRAIN_GAP_REMASK_DEFAULT_P_MASK}" >&2
 echo "GAP GRPO loss weight: ${TRAIN_GAP_GRPO_LOSS_WEIGHT}" >&2
 echo "GAP GRPO action granularity: ${TRAIN_GAP_GRPO_ACTION_GRANULARITY}" >&2
+echo "GAP GRPO ignore rollout confidence: ${TRAIN_GAP_GRPO_IGNORE_ROLLOUT_CONFIDENCE}" >&2
+echo "GAP GRPO joint progress repair: ${TRAIN_GAP_GRPO_JOINT_PROGRESS_REPAIR}" >&2
+echo "GAP GRPO commit window blocks: ${TRAIN_GAP_GRPO_COMMIT_WINDOW_BLOCKS}" >&2
+echo "GAP GRPO commit budget tokens: ${TRAIN_GAP_GRPO_COMMIT_BUDGET_TOKENS}" >&2
+echo "GAP GRPO repair window blocks: ${TRAIN_GAP_GRPO_REPAIR_WINDOW_BLOCKS}" >&2
+echo "GAP GRPO max repair tokens: ${TRAIN_GAP_GRPO_MAX_REPAIR_TOKENS}" >&2
+echo "GAP GRPO net growth tokens: ${TRAIN_GAP_GRPO_NET_GROWTH_TOKENS}" >&2
+echo "GAP GRPO use repair advantage: ${TRAIN_GAP_GRPO_USE_REPAIR_ADVANTAGE}" >&2
+echo "GAP GRPO repair advantage normalize: ${TRAIN_GAP_GRPO_REPAIR_ADVANTAGE_NORMALIZE}" >&2
 echo "GAP GRPO num samples: ${TRAIN_GAP_GRPO_NUM_SAMPLES}" >&2
 echo "GAP GRPO num parents: ${TRAIN_GAP_GRPO_NUM_PARENTS}" >&2
 echo "GAP GRPO min visible blocks: ${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS}" >&2
@@ -741,6 +841,12 @@ echo "GAP GRPO rollout temperature: ${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" >&2
 echo "GAP GRPO initial rollout temperature: ${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" >&2
 echo "GAP GRPO rollout top-k: ${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" >&2
 echo "GAP GRPO rollout top-p: ${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" >&2
+echo "GAP GRPO counterfactual reward mode: ${TRAIN_GAP_GRPO_COUNTERFACTUAL_REWARD_MODE}" >&2
+echo "GAP GRPO counterfactual correctness weight: ${TRAIN_GAP_GRPO_COUNTERFACTUAL_CORRECTNESS_WEIGHT}" >&2
+echo "GAP GRPO counterfactual span cost weight: ${TRAIN_GAP_GRPO_COUNTERFACTUAL_SPAN_COST_WEIGHT}" >&2
+echo "GAP GRPO counterfactual edit cost weight: ${TRAIN_GAP_GRPO_COUNTERFACTUAL_EDIT_COST_WEIGHT}" >&2
+echo "GAP GRPO counterfactual math bonus: ${TRAIN_GAP_GRPO_COUNTERFACTUAL_MATH_BONUS}" >&2
+echo "GAP GRPO counterfactual normalize by span: ${TRAIN_GAP_GRPO_COUNTERFACTUAL_NORMALIZE_BY_SPAN}" >&2
 echo "Disable gradient checkpointing: ${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" >&2
 echo "Training args gradient checkpointing: ${TRAIN_GRADIENT_CHECKPOINTING}" >&2
 echo "Use reentrant GC: ${TRAIN_USE_REENTRANT_GC}" >&2

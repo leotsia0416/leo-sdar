@@ -1575,6 +1575,11 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                 if "streaming_slot_indices" in training_batch or use_remask_aux:
                     proposal_logits = self.lm_head(hidden_states).float()
                     proposal_ids = proposal_logits.argmax(dim=-1)
+                    proposal_target_probs = (
+                        proposal_logits.softmax(dim=-1)
+                        .gather(-1, train_input_ids[training_batch["logits_to_keep_half"]].unsqueeze(-1))
+                        .squeeze(-1)
+                    )
                     proposal_scores = (
                         proposal_logits.gather(-1, proposal_ids.unsqueeze(-1)).squeeze(-1)
                         - torch.logsumexp(proposal_logits, dim=-1)
@@ -1616,12 +1621,16 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                         masked_indices=training_batch["logits_to_keep_half"],
                         p_mask=training_batch["p_mask"],
                         proposal_ids=proposal_ids,
+                        proposal_target_probs=proposal_target_probs,
                         remask_logits=remask_logits,
                         candidate_mask_full=remask_candidate_mask,
                         mask_token_id=self.config.mask_token_id,
                         remask_threshold=getattr(self.config, "gap_remask_threshold", 0.5),
                         remask_loss_weight=getattr(self.config, "gap_remask_loss_weight", 1.0),
                         remask_default_p_mask=getattr(self.config, "gap_remask_default_p_mask", 1.0),
+                        block_size=self.config.block_size,
+                        supervision_mode=getattr(self.config, "gap_remask_supervision", "hard_mismatch"),
+                        label_epsilon=float(getattr(self.config, "gap_remask_label_epsilon", 0.05)),
                         target_scope_mask=training_batch["target_scope_mask"],
                     )
                     remask_loss = gap_outputs.remask_loss

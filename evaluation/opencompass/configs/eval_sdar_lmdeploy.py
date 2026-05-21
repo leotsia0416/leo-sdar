@@ -4,10 +4,12 @@ from opencompass.datasets import (
     IFEvalDataset,
     IFEvaluator,
     MATHEvaluator,
+    MATHDataset,
     gsm8k_dataset_postprocess,
     math_postprocess_sdar,
     math_postprocess_v2,
 )
+from opencompass.evaluator import MATHVerifyEvaluator
 from opencompass.models import LMDeploywithChatTemplate
 from opencompass.openicl.icl_inferencer import GenInferencer
 from opencompass.openicl.icl_prompt_template import PromptTemplate
@@ -94,8 +96,44 @@ if not _os.path.exists(_os.path.join(GSM8K_PATH, 'test.jsonl')):
 if not (0 < CONFIDENCE_THRESHOLD <= 1.0):
     raise ValueError('SDAR_CONFIDENCE_THRESHOLD must be in the range (0, 1].')
 
-if EVAL_SCOPE not in {'gsm8k', 'full'}:
-    raise ValueError("SDAR_EVAL_SCOPE must be either 'gsm8k' or 'full'.")
+if EVAL_SCOPE not in {'gsm8k', 'math500', 'full'}:
+    raise ValueError("SDAR_EVAL_SCOPE must be one of: 'gsm8k', 'math500', 'full'.")
+
+if EVAL_SCOPE == 'math500':
+    math_datasets = [
+        dict(
+            type=MATHDataset,
+            abbr='math_prm800k_500',
+            path='opencompass/math',
+            file_name='test_prm800k_500.json',
+            reader_cfg=dict(input_columns=['problem'], output_column='solution'),
+            infer_cfg=dict(
+                prompt_template=dict(
+                    type=PromptTemplate,
+                    template=dict(
+                        round=[
+                            dict(
+                                role='HUMAN',
+                                prompt=(
+                                    '{problem}\nPlease reason step by step, '
+                                    'and put your final answer within \\boxed{}.'
+                                ),
+                            ),
+                        ],
+                    ),
+                ),
+                retriever=dict(type=ZeroRetriever),
+                inferencer=dict(type=GenInferencer),
+            ),
+            eval_cfg=dict(evaluator=dict(type=MATHVerifyEvaluator)),
+        )
+    ]
+
+if EVAL_SCOPE == 'full':
+    with read_base():
+        from opencompass.configs.datasets.math.math_prm800k_500_0shot_cot_gen_11c4b5 import (
+            math_datasets,
+        )
 
 if EVAL_SCOPE == 'full':
     with read_base():
@@ -107,9 +145,6 @@ if EVAL_SCOPE == 'full':
         )
         from opencompass.configs.datasets.humaneval.humaneval_gen import (
             humaneval_datasets,
-        )
-        from opencompass.configs.datasets.math.math_prm800k_500_0shot_cot_gen_11c4b5 import (
-            math_datasets,
         )
         from opencompass.configs.datasets.mbpp.sanitized_mbpp_mdblock_0shot_nocot_gen_a2e416 import (
             sanitized_mbpp_datasets,
@@ -239,6 +274,11 @@ gsm8k_summarizer = dict(
     summary_groups=[],
 )
 
+math500_summarizer = dict(
+    dataset_abbrs=[['math_prm800k_500', 'accuracy']],
+    summary_groups=[],
+)
+
 if EVAL_SCOPE == 'full':
     datasets = [
         *mmlu_datasets,
@@ -250,6 +290,9 @@ if EVAL_SCOPE == 'full':
         *ifeval_datasets,
     ]
     summarizer = full_summarizer
+elif EVAL_SCOPE == 'math500':
+    datasets = [*math_datasets]
+    summarizer = math500_summarizer
 else:
     datasets = [*gsm8k_datasets]
     summarizer = gsm8k_summarizer

@@ -35,6 +35,31 @@ def build_p_mask_full(
     return p_mask_full
 
 
+def _build_block_soft_targets(
+    candidate_mask_full: torch.BoolTensor,
+    proposal_target_probs: torch.FloatTensor,
+    masked_indices: torch.BoolTensor,
+    block_size: int,
+    label_epsilon: float,
+) -> torch.FloatTensor:
+    token_soft_target = label_epsilon + (1.0 - 2.0 * label_epsilon) * (1.0 - proposal_target_probs.clamp(0.0, 1.0))
+    token_soft_full = torch.zeros_like(masked_indices, dtype=torch.float32)
+    token_soft_full[masked_indices] = token_soft_target
+    block_soft_full = token_soft_full.clone()
+    seq_len = masked_indices.shape[1]
+
+    for batch_idx in range(masked_indices.shape[0]):
+        for block_start in range(0, seq_len, block_size):
+            block_end = min(block_start + block_size, seq_len)
+            block_candidates = candidate_mask_full[batch_idx, block_start:block_end]
+            if not block_candidates.any():
+                continue
+            block_target = token_soft_full[batch_idx, block_start:block_end][block_candidates].mean()
+            block_soft_full[batch_idx, block_start:block_end][block_candidates] = block_target
+
+    return block_soft_full[masked_indices]
+
+
 def get_num_transfer_tokens(block_length: int, steps: int) -> torch.LongTensor:
     if steps <= 0:
         raise ValueError(f"steps must be positive, got {steps}")
@@ -251,12 +276,16 @@ def apply_gap_remask(
     masked_indices: torch.BoolTensor,
     p_mask: torch.FloatTensor,
     proposal_ids: torch.LongTensor,
+    proposal_target_probs: torch.FloatTensor,
     remask_logits: torch.FloatTensor,
     candidate_mask_full: torch.BoolTensor,
     mask_token_id: int,
     remask_threshold: float,
     remask_loss_weight: float,
     remask_default_p_mask: float,
+    block_size: int,
+    supervision_mode: str = "hard_mismatch",
+    label_epsilon: float = 0.05,
     target_scope_mask: Optional[torch.BoolTensor] = None,
     ignore_index: int = -100,
 ) -> GapRemaskOutputs:
@@ -271,7 +300,20 @@ def apply_gap_remask(
         z_accept[full_candidate_mask] = clean_input_ids[full_candidate_mask]
 
     candidate_logits = remask_logits[candidate_mask_flat]
-    candidate_targets = remask_target_flat[candidate_mask_flat].float()
+    if supervision_mode == "remedi_soft":
+        soft_target_flat = label_epsilon + (1.0 - 2.0 * label_epsilon) * (1.0 - proposal_target_probs.clamp(0.0, 1.0))
+        candidate_targets = soft_target_flat[candidate_mask_flat]
+    elif supervision_mode == "remedi_block_soft":
+        block_soft_target_flat = _build_block_soft_targets(
+            candidate_mask_full=full_candidate_mask,
+            proposal_target_probs=proposal_target_probs,
+            masked_indices=masked_indices,
+            block_size=block_size,
+            label_epsilon=label_epsilon,
+        )
+        candidate_targets = block_soft_target_flat[candidate_mask_flat]
+    else:
+        candidate_targets = remask_target_flat[candidate_mask_flat].float()
     remask_pred_flat = torch.zeros_like(candidate_mask_flat)
     if candidate_logits.numel() > 0:
         remask_loss = F.binary_cross_entropy_with_logits(candidate_logits, candidate_targets)
@@ -316,6 +358,7 @@ def apply_gap_remask(
         "candidate_tokens": float(candidate_mask_flat.sum().item()),
         "remask_positive_rate": remask_positive / candidate_total,
         "remask_pred_rate": remask_predicted / candidate_total,
+        "remask_target_mean": float(candidate_targets.mean().item()) if candidate_logits.numel() > 0 else 0.0,
         "projected_mask_tokens": float(projected_mask.sum().item()),
         "remask_loss": float((remask_loss.detach() * remask_loss_weight).item()),
     }

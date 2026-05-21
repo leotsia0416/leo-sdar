@@ -77,10 +77,14 @@ DO_SAMPLE = _env_flag('SDAR_DO_SAMPLE', False)
 RANDOM_SEED_ENV = _os.environ.get('SDAR_LMDEPLOY_RANDOM_SEED', '').strip()
 RANDOM_SEED = int(RANDOM_SEED_ENV) if RANDOM_SEED_ENV else None
 GAP_REMASK_THRESHOLD = float(_os.environ.get('SDAR_REMASK_THRESHOLD', '0.5'))
-GAP_REMASK_INTERVAL_BLOCKS = int(_os.environ.get('SDAR_REMASK_INTERVAL_BLOCKS', '1'))
 GAP_REMASK_START_TOKENS = int(_os.environ.get('SDAR_REMASK_START_TOKENS', '0'))
 GAP_REMASK_START_BLOCK = max(0, (GAP_REMASK_START_TOKENS + BLOCK_LENGTH - 1) // BLOCK_LENGTH)
-GAP_REMASK_MAX_TOKENS_PER_BLOCK = int(_os.environ.get('SDAR_LMDEPLOY_GAP_REMASK_MAX_TOKENS_PER_BLOCK', '0'))
+COMMIT_WINDOW_BLOCKS = int(_os.environ.get('SDAR_COMMIT_WINDOW_BLOCKS', '4'))
+COMMIT_BUDGET_TOKENS = int(_os.environ.get('SDAR_COMMIT_BUDGET_TOKENS', str(BLOCK_LENGTH)))
+REPAIR_WINDOW_BLOCKS = int(_os.environ.get('SDAR_REPAIR_WINDOW_BLOCKS', '8'))
+MAX_REPAIR_TOKENS = int(_os.environ.get('SDAR_MAX_REPAIR_TOKENS', '3'))
+NET_GROWTH_TOKENS = int(_os.environ.get('SDAR_NET_GROWTH_TOKENS', '1'))
+POLICY_TEMPERATURE = float(_os.environ.get('SDAR_POLICY_TEMPERATURE', str(TEMPERATURE)))
 
 if not _os.path.isdir(MODEL_PATH):
     raise FileNotFoundError(
@@ -307,10 +311,15 @@ models = [
             dllm_denoising_steps=BLOCK_LENGTH,
             dllm_confidence_threshold=CONFIDENCE_THRESHOLD,
             dllm_unmasking_strategy=dllm_unmasking_strategy,
-            gap_remask_threshold=GAP_REMASK_THRESHOLD,
-            gap_remask_interval_blocks=GAP_REMASK_INTERVAL_BLOCKS,
-            gap_remask_start_block=GAP_REMASK_START_BLOCK,
-            gap_remask_max_tokens_per_block=GAP_REMASK_MAX_TOKENS_PER_BLOCK,
+            commit_threshold=CONFIDENCE_THRESHOLD,
+            repair_threshold=GAP_REMASK_THRESHOLD,
+            commit_window_blocks=COMMIT_WINDOW_BLOCKS,
+            commit_budget_tokens=COMMIT_BUDGET_TOKENS,
+            repair_window_blocks=REPAIR_WINDOW_BLOCKS,
+            max_repair_tokens=MAX_REPAIR_TOKENS,
+            net_growth_tokens=NET_GROWTH_TOKENS,
+            policy_temperature=POLICY_TEMPERATURE,
+            repair_start_block=GAP_REMASK_START_BLOCK,
         ),
     )
 ]

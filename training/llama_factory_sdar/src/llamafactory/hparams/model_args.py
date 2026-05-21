@@ -255,6 +255,10 @@ class BaseModelArguments:
         default=None,
         metadata={"help": "Legacy GAP remask supervision mode kept for backward-compatible config parsing."},
     )
+    gap_remask_label_epsilon: Optional[float] = field(
+        default=None,
+        metadata={"help": "Soft-label epsilon for REMEDI-style GAP remask SFT supervision."},
+    )
     gap_remask_adv_warmup_ratio: Optional[float] = field(
         default=None,
         metadata={"help": "Legacy GAP remask advantage warmup ratio kept for backward-compatible config parsing."},
@@ -281,7 +285,59 @@ class BaseModelArguments:
     )
     gap_grpo_action_granularity: Optional[str] = field(
         default=None,
-        metadata={"help": "Action granularity used by GAP GRPO remask branches: threshold, token, or rollback."},
+        metadata={
+            "help": "Action granularity used by GAP GRPO remask branches: threshold, token, rollback, or block_topk."
+        },
+    )
+    gap_grpo_ignore_rollout_confidence: Optional[bool] = field(
+        default=None,
+        metadata={
+            "help": "If enabled, use confidence-free sequential terminal rollout inside GAP GRPO reward evaluation."
+        },
+    )
+    gap_grpo_include_noop_action: Optional[bool] = field(
+        default=None,
+        metadata={
+            "help": "If enabled, reserve one GAP GRPO branch for an explicit no-op/no-remask action."
+        },
+    )
+    gap_grpo_joint_progress_repair: Optional[bool] = field(
+        default=None,
+        metadata={
+            "help": "If enabled, terminal GAP GRPO rollouts jointly select commit and repair blocks each step."
+        },
+    )
+    gap_grpo_commit_window_blocks: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of frontier masked blocks exposed to the joint GAP GRPO commit scorer."},
+    )
+    gap_grpo_commit_budget_tokens: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum masked tokens that joint GAP GRPO may commit per rollout step."},
+    )
+    gap_grpo_repair_window_blocks: Optional[int] = field(
+        default=None,
+        metadata={"help": "Recent visible answer window size used by joint GAP GRPO repair scoring."},
+    )
+    gap_grpo_max_repair_tokens: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum visible answer tokens joint GAP GRPO may remask per rollout step."},
+    )
+    gap_grpo_net_growth_tokens: Optional[int] = field(
+        default=None,
+        metadata={"help": "Required net committed tokens minus remasked tokens per joint GAP GRPO rollout step."},
+    )
+    gap_grpo_use_repair_advantage: Optional[bool] = field(
+        default=None,
+        metadata={
+            "help": "If enabled, compute GAP GRPO advantages as commit+repair reward deltas versus the commit-only baseline branch."
+        },
+    )
+    gap_grpo_repair_advantage_normalize: Optional[bool] = field(
+        default=None,
+        metadata={
+            "help": "If enabled, normalize repair-vs-baseline deltas across sampled repair branches before the GAP GRPO update."
+        },
     )
     gap_grpo_num_samples: Optional[int] = field(
         default=None,
@@ -374,6 +430,38 @@ class BaseModelArguments:
     gap_grpo_rollout_top_p: Optional[float] = field(
         default=None,
         metadata={"help": "Top-p truncation used for stochastic GAP GRPO proposal sampling. 1.0 disables top-p truncation."},
+    )
+    gap_grpo_counterfactual_reward_mode: Optional[str] = field(
+        default=None,
+        metadata={"help": "Counterfactual reward shaping mode used by trajectory-remask GAP GRPO event credit."},
+    )
+    gap_grpo_counterfactual_correctness_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Extra weight applied to correctness delta inside counterfactual GAP GRPO event gains."},
+    )
+    gap_grpo_counterfactual_span_cost_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Penalty weight applied to repaired block-span size inside counterfactual GAP GRPO event gains."},
+    )
+    gap_grpo_counterfactual_edit_cost_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Penalty weight applied to token edit ratio inside counterfactual GAP GRPO event gains."},
+    )
+    gap_grpo_counterfactual_math_bonus: Optional[float] = field(
+        default=None,
+        metadata={"help": "Bonus weight for successful repairs over math-like tokens inside counterfactual GAP GRPO event gains."},
+    )
+    gap_grpo_counterfactual_normalize_by_span: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Whether to normalize counterfactual GAP GRPO event gains by repaired block-span length."},
+    )
+    remask_trace_credit_mode: Optional[str] = field(
+        default=None,
+        metadata={"help": "Credit assignment mode for trajectory-remask GRPO, e.g. trajectory, event_discount, or event_counterfactual."},
+    )
+    remask_trace_gamma: Optional[float] = field(
+        default=None,
+        metadata={"help": "Discount factor used when remask trace credit mode aggregates event-level log-probabilities."},
     )
 
     def __post_init__(self):
