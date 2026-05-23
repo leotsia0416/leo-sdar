@@ -99,6 +99,34 @@ class LMDeploywithChatTemplate(BaseModel):
         self.fastchat_template = fastchat_template
         self.stop_words = list(set(stop_words + self._get_potential_stop_words(path)))
 
+    def close(self):
+        pipe = getattr(self, 'pipe', None)
+        if pipe is not None and hasattr(pipe, 'close'):
+            try:
+                pipe.close()
+            except Exception:
+                pass
+            self.pipe = None
+
+        try:
+            from torch._inductor.async_compile import shutdown_compile_workers
+            shutdown_compile_workers()
+        except Exception:
+            pass
+
+        try:
+            import ray
+            if ray.is_initialized():
+                ray.shutdown()
+        except Exception:
+            pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _load_model(self, path: str, added_model_kwargs: dict = dict()):
         import ray
 
@@ -150,6 +178,28 @@ class LMDeploywithChatTemplate(BaseModel):
         potential_stop_words = [s for s in potential_stop_words if s]
         return potential_stop_words
 
+    def _prepare_messages(self, inputs: List[str]):
+        messages = _convert_chat_messages(inputs)
+        if self.fastchat_template:
+            return _format_with_fast_chat_template(messages, self.fastchat_template)
+
+        messages = [self.tokenizer.apply_chat_template(m, add_generation_prompt=True, tokenize=False) for m in messages]
+        if self.tokenizer.bos_token:
+            bos_token = self.tokenizer.bos_token
+            messages = [message.removeprefix(bos_token) if message.startswith(bos_token) else message for message in messages]
+        return messages
+
+    def _build_generation_config(self, max_out_len: int, stopping_criteria: List[str], **kwargs):
+        DEFAULT_GENERATION_KWARGS = {
+            'temperature': 0,
+            'max_new_tokens': max_out_len,
+            'stop_words': list(set(self.stop_words + stopping_criteria))
+        }
+        sampling_kwargs = DEFAULT_GENERATION_KWARGS.copy()
+        sampling_kwargs.update(self.generation_kwargs)
+        sampling_kwargs.update(kwargs)
+        return GenerationConfig(**sampling_kwargs)
+
     def generate(self, inputs: List[str], max_out_len: int, stopping_criteria: List[str] = [], **kwargs) -> List[str]:
         """Generate results given a list of inputs.
 
@@ -160,27 +210,8 @@ class LMDeploywithChatTemplate(BaseModel):
         Returns:
             List[str]: A list of generated strings.
         """
-        messages = _convert_chat_messages(inputs)
-        if self.fastchat_template:
-            messages = _format_with_fast_chat_template(messages, self.fastchat_template)
-        else:
-            messages = [self.tokenizer.apply_chat_template(m, add_generation_prompt=True, tokenize=False) for m in messages]
-            # vLLM tokenize prompts by AutoTokenizer with its default parameter "add_special_token=True"
-            # OC add bos_token in the prompt, which requires tokenizing prompts using "add_speicial_token=False"
-            # But vLLM doesn't have "add_speicial_token" in the pipeline API. So, we remove bos_token
-            # from messages as a workaround
-            if self.tokenizer.bos_token:
-                bos_token = self.tokenizer.bos_token
-                messages = [message.removeprefix(bos_token) if message.startswith(bos_token) else message for message in messages]
-        DEFAULT_GENERATION_KWARGS = {
-            'temperature': 0,
-            'max_new_tokens': max_out_len,
-            'stop_words': list(set(self.stop_words + stopping_criteria))
-        }
-        sampling_kwargs = DEFAULT_GENERATION_KWARGS.copy()
-        sampling_kwargs.update(self.generation_kwargs)
-        sampling_kwargs.update(kwargs)
-        sampling_kwargs = GenerationConfig(**sampling_kwargs)
+        messages = self._prepare_messages(inputs)
+        sampling_kwargs = self._build_generation_config(max_out_len, stopping_criteria, **kwargs)
         self.logger.info('Sampling Params of LMDeploy: ')
         self.logger.info(sampling_kwargs)
 

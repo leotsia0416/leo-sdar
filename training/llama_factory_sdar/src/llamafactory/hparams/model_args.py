@@ -431,6 +431,50 @@ class BaseModelArguments:
         default=None,
         metadata={"help": "Top-p truncation used for stochastic GAP GRPO proposal sampling. 1.0 disables top-p truncation."},
     )
+    gap_remask_warmup_corruption_mode: Optional[str] = field(
+        default=None,
+        metadata={"help": "Remask-head warmup corruption mode: generated_window or topk_visible_replace."},
+    )
+    gap_remask_warmup_mask_prob: Optional[float] = field(
+        default=None,
+        metadata={"help": "Forward-corruption mask probability for top-k visible replacement remask warmup."},
+    )
+    gap_remask_warmup_replace_ratio: Optional[float] = field(
+        default=None,
+        metadata={"help": "Fraction of visible answer tokens replaced during top-k remask warmup."},
+    )
+    gap_remask_warmup_top_k: Optional[int] = field(
+        default=None,
+        metadata={"help": "Top-k candidate pool used for plausible visible-token replacement in remask warmup."},
+    )
+    gap_remask_warmup_top_p: Optional[float] = field(
+        default=None,
+        metadata={"help": "Top-p candidate pool used for plausible visible-token replacement in remask warmup."},
+    )
+    gap_remask_warmup_temperature: Optional[float] = field(
+        default=None,
+        metadata={"help": "Sampling temperature for plausible visible-token replacement in remask warmup."},
+    )
+    gap_rollback_max_blocks: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum editable-horizon rollback depth. Actions are h in [0, gap_rollback_max_blocks]."},
+    )
+    gap_rollback_age_threshold_slope: Optional[float] = field(
+        default=None,
+        metadata={"help": "Probability-threshold increment per block age for rollback-depth remasking."},
+    )
+    gap_rollback_token_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Reward cost applied per token remasked by the rollback-depth policy."},
+    )
+    gap_rollback_depth_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Reward cost applied per selected rollback-depth block."},
+    )
+    gap_rollback_churn_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Reserved reward cost for repeated remasking of the same token position."},
+    )
     gap_grpo_counterfactual_reward_mode: Optional[str] = field(
         default=None,
         metadata={"help": "Counterfactual reward shaping mode used by trajectory-remask GAP GRPO event credit."},

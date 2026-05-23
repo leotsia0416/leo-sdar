@@ -8,7 +8,10 @@ from opencompass.datasets import (
     math_postprocess_sdar,
     math_postprocess_v2,
 )
-from opencompass.models import LMDeployGapRemaskwithChatTemplate
+from opencompass.models import (
+    LMDeployGapRemaskwithChatTemplate,
+    LMDeploywithChatTemplate,
+)
 from opencompass.openicl.icl_inferencer import GenInferencer
 from opencompass.openicl.icl_prompt_template import PromptTemplate
 from opencompass.openicl.icl_retriever import ZeroRetriever
@@ -85,6 +88,7 @@ REPAIR_WINDOW_BLOCKS = int(_os.environ.get('SDAR_REPAIR_WINDOW_BLOCKS', '8'))
 MAX_REPAIR_TOKENS = int(_os.environ.get('SDAR_MAX_REPAIR_TOKENS', '3'))
 NET_GROWTH_TOKENS = int(_os.environ.get('SDAR_NET_GROWTH_TOKENS', '1'))
 POLICY_TEMPERATURE = float(_os.environ.get('SDAR_POLICY_TEMPERATURE', str(TEMPERATURE)))
+ENABLE_REMASK = _env_flag('SDAR_ENABLE_REMASK', True)
 
 if not _os.path.isdir(MODEL_PATH):
     raise FileNotFoundError(
@@ -275,10 +279,13 @@ dllm_unmasking_strategy = (
     else 'low_confidence_static'
 )
 model_abbr = (
-    f'{MODEL_NAME}-lmdeploy-gapremask-b{BLOCK_LENGTH}'
+    f'{MODEL_NAME}-lmdeploy-'
+    f'{"gapremask" if ENABLE_REMASK else "baseline"}-'
+    f'b{BLOCK_LENGTH}'
     f'-thr{_format_threshold(CONFIDENCE_THRESHOLD)}'
-    f'-rt{_format_threshold(GAP_REMASK_THRESHOLD)}'
 )
+if ENABLE_REMASK:
+    model_abbr += f'-rt{_format_threshold(GAP_REMASK_THRESHOLD)}'
 if DO_SAMPLE:
     model_abbr += (
         f'-sample-t{_format_threshold(TEMPERATURE)}'
@@ -299,7 +306,7 @@ if RANDOM_SEED is not None:
 
 models = [
     dict(
-        type=LMDeployGapRemaskwithChatTemplate,
+        type=LMDeployGapRemaskwithChatTemplate if ENABLE_REMASK else LMDeploywithChatTemplate,
         abbr=model_abbr,
         path=MODEL_PATH,
         run_cfg=dict(num_gpus=TP),
@@ -311,15 +318,21 @@ models = [
             dllm_denoising_steps=BLOCK_LENGTH,
             dllm_confidence_threshold=CONFIDENCE_THRESHOLD,
             dllm_unmasking_strategy=dllm_unmasking_strategy,
-            commit_threshold=CONFIDENCE_THRESHOLD,
-            repair_threshold=GAP_REMASK_THRESHOLD,
-            commit_window_blocks=COMMIT_WINDOW_BLOCKS,
-            commit_budget_tokens=COMMIT_BUDGET_TOKENS,
-            repair_window_blocks=REPAIR_WINDOW_BLOCKS,
-            max_repair_tokens=MAX_REPAIR_TOKENS,
-            net_growth_tokens=NET_GROWTH_TOKENS,
-            policy_temperature=POLICY_TEMPERATURE,
-            repair_start_block=GAP_REMASK_START_BLOCK,
+            **(
+                dict(
+                    commit_threshold=CONFIDENCE_THRESHOLD,
+                    repair_threshold=GAP_REMASK_THRESHOLD,
+                    commit_window_blocks=COMMIT_WINDOW_BLOCKS,
+                    commit_budget_tokens=COMMIT_BUDGET_TOKENS,
+                    repair_window_blocks=REPAIR_WINDOW_BLOCKS,
+                    max_repair_tokens=MAX_REPAIR_TOKENS,
+                    net_growth_tokens=NET_GROWTH_TOKENS,
+                    policy_temperature=POLICY_TEMPERATURE,
+                    repair_start_block=GAP_REMASK_START_BLOCK,
+                )
+                if ENABLE_REMASK
+                else {}
+            ),
         ),
     )
 ]

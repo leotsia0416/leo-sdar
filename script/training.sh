@@ -601,6 +601,7 @@ train_gap_grpo_max_correct_count = sys.argv[68]
 train_gap_remask_supervision = sys.argv[69]
 train_gap_remask_label_epsilon = sys.argv[70]
 text = config_path.read_text()
+train_output_dir = os.environ.get("TRAIN_OUTPUT_DIR", "")
 
 
 def set_key(text: str, key: str, value: str) -> str:
@@ -704,6 +705,23 @@ updated = set_key(
     "gap_grpo_rollout_top_p",
     train_gap_grpo_rollout_top_p if train_gap_grpo_rollout_top_p else "null",
 )
+for _config_key, _env_key, _default in (
+    ("gap_remask_warmup_corruption_mode", "TRAIN_GAP_REMASK_WARMUP_CORRUPTION_MODE", "generated_window"),
+    ("gap_remask_warmup_mask_prob", "TRAIN_GAP_REMASK_WARMUP_MASK_PROB", "0.5"),
+    ("gap_remask_warmup_replace_ratio", "TRAIN_GAP_REMASK_WARMUP_REPLACE_RATIO", "0.15"),
+    ("gap_remask_warmup_top_k", "TRAIN_GAP_REMASK_WARMUP_TOP_K", "50"),
+    ("gap_remask_warmup_top_p", "TRAIN_GAP_REMASK_WARMUP_TOP_P", "1.0"),
+    ("gap_remask_warmup_temperature", "TRAIN_GAP_REMASK_WARMUP_TEMPERATURE", "0.7"),
+):
+    updated = set_key(updated, _config_key, os.environ.get(_env_key, _default))
+for _config_key, _env_key, _default in (
+    ("gap_rollback_max_blocks", "TRAIN_GAP_ROLLBACK_MAX_BLOCKS", "8"),
+    ("gap_rollback_age_threshold_slope", "TRAIN_GAP_ROLLBACK_AGE_THRESHOLD_SLOPE", "0.0"),
+    ("gap_rollback_token_cost", "TRAIN_GAP_ROLLBACK_TOKEN_COST", "0.0"),
+    ("gap_rollback_depth_cost", "TRAIN_GAP_ROLLBACK_DEPTH_COST", "0.0"),
+    ("gap_rollback_churn_cost", "TRAIN_GAP_ROLLBACK_CHURN_COST", "0.0"),
+):
+    updated = set_key(updated, _config_key, os.environ.get(_env_key, _default))
 updated = set_key(
     updated,
     "gap_grpo_counterfactual_reward_mode",
@@ -752,6 +770,8 @@ if train_cutoff_len:
     updated = set_key(updated, "cutoff_len", train_cutoff_len)
 if train_overwrite_cache:
     updated = set_key(updated, "overwrite_cache", train_overwrite_cache)
+if train_output_dir:
+    updated = set_key(updated, "output_dir", train_output_dir)
 
 if train_run_name_base:
     run_name_base = train_run_name_base

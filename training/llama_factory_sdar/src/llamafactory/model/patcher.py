@@ -165,6 +165,17 @@ def patch_config(
         "gap_grpo_initial_rollout_temperature": model_args.gap_grpo_initial_rollout_temperature,
         "gap_grpo_rollout_top_k": model_args.gap_grpo_rollout_top_k,
         "gap_grpo_rollout_top_p": model_args.gap_grpo_rollout_top_p,
+        "gap_remask_warmup_corruption_mode": model_args.gap_remask_warmup_corruption_mode,
+        "gap_remask_warmup_mask_prob": model_args.gap_remask_warmup_mask_prob,
+        "gap_remask_warmup_replace_ratio": model_args.gap_remask_warmup_replace_ratio,
+        "gap_remask_warmup_top_k": model_args.gap_remask_warmup_top_k,
+        "gap_remask_warmup_top_p": model_args.gap_remask_warmup_top_p,
+        "gap_remask_warmup_temperature": model_args.gap_remask_warmup_temperature,
+        "gap_rollback_max_blocks": model_args.gap_rollback_max_blocks,
+        "gap_rollback_age_threshold_slope": model_args.gap_rollback_age_threshold_slope,
+        "gap_rollback_token_cost": model_args.gap_rollback_token_cost,
+        "gap_rollback_depth_cost": model_args.gap_rollback_depth_cost,
+        "gap_rollback_churn_cost": model_args.gap_rollback_churn_cost,
     }
     for attr_name, attr_value in gap_optional_args.items():
         if attr_value is not None:
