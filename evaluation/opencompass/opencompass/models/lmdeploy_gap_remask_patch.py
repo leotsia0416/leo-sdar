@@ -1,6 +1,7 @@
 """Runtime patches for a native frontier-block GAP remask route on installed LMDeploy."""
 
 from collections.abc import Iterable
+import inspect
 import json
 import os
 
@@ -12,6 +13,14 @@ GAP_REMASK_STRATEGY = 'gap_remask'
 _PATCHED = False
 _GAP_REMASK_HEAD_LOADED = False
 _LAST_GAP_REMASK_LOGITS = None
+_LAST_GAP_REMASK_ANALYSIS_LOGITS = None
+_LAST_GAP_REMASK_ANALYSIS_MASK = None
+_AUX_ANALYSIS_MODEL = None
+_AUX_ANALYSIS_MODEL_DEVICE = None
+_AUX_ANALYSIS_MODEL_ERROR = None
+_AUX_ANALYSIS_MODEL_LOAD_FAILED = False
+_TRACE_TOKENIZER = None
+_TRACE_TOKENIZER_ERROR = None
 _HISTORY_ROLLBACK_COOLDOWN = 0
 _HISTORY_ROLLBACK_ACTIVE = 0
 _HISTORY_REPAIR_STEPS_REMAINING = 0
@@ -20,12 +29,15 @@ _SINGLE_BLOCK_STALL_SIGNATURE = None
 _SINGLE_BLOCK_STALL_COUNT = 0
 _PENDING_PREFILL_WINDOW_BY_SESSION = {}
 _FORCE_FULL_WINDOW_TOKENS = 0
+_LAST_HISTORY_ROLLBACK_OUTPUT_TOKENS = 0
 _REMASK_TRACE = dict(
     steps_with_remask=0,
     total_remasked_tokens=0,
     remasked_tokens_per_step=[],
     total_eligible_blocks=0,
     eligible_blocks_per_step=[],
+    eligible_unique_blocks_per_step=[],
+    eligible_block_ids_per_step=[],
     dllm_masked_tokens=0,
     dllm_unmasked_tokens=0,
     dllm_cached_tokens=0,
@@ -43,6 +55,12 @@ _REMASK_TRACE = dict(
     history_rollback_events=0,
     history_rollback_tokens=0,
     history_rollback_window_tokens=[],
+    last_history_rollback_output_tokens=0,
+    selected_positions_per_step=[],
+    selected_blocks_per_step=[],
+    aux_analysis_runs=0,
+    aux_analysis_selected_tokens=0,
+    aux_analysis_selected_blocks_per_step=[],
 )
 _STEP_DEBUG_COUNTER = 0
 
@@ -116,6 +134,15 @@ def _int_env_any(names: list[str], default: int) -> int:
     return default
 
 
+def _env_flag_any(names: list[str], default: bool = False) -> bool:
+    for name in names:
+        value = os.getenv(name)
+        if value is None:
+            continue
+        return value.strip().lower() in {'1', 'true', 'yes', 'on'}
+    return default
+
+
 def _step_trace_path() -> str:
     return os.getenv('SDAR_LMDEPLOY_REMASK_STEP_TRACE_PATH', '').strip()
 
@@ -133,6 +160,229 @@ def _tensor_preview(value, limit: int = 8):
         return value.flatten()[:limit].detach().cpu().tolist()
     except Exception:
         return None
+
+
+def _tensor_list(value):
+    if value is None or not hasattr(value, 'detach'):
+        return None
+    try:
+        return value.detach().cpu().tolist()
+    except Exception:
+        return None
+
+
+def _load_trace_tokenizer():
+    global _TRACE_TOKENIZER, _TRACE_TOKENIZER_ERROR
+    if _TRACE_TOKENIZER is not None:
+        return _TRACE_TOKENIZER
+    if _TRACE_TOKENIZER_ERROR is not None:
+        return None
+
+    model_path = (
+        os.getenv('SDAR_LMDEPLOY_MODEL_PATH', '').strip()
+        or os.getenv('SDAR_MODEL_PATH', '').strip()
+    )
+    if not model_path:
+        _TRACE_TOKENIZER_ERROR = 'missing_model_path'
+        return None
+
+    try:
+        from transformers import AutoTokenizer
+
+        _TRACE_TOKENIZER = AutoTokenizer.from_pretrained(
+            model_path,
+            trust_remote_code=True,
+            local_files_only=True,
+        )
+        return _TRACE_TOKENIZER
+    except Exception as exc:
+        _TRACE_TOKENIZER_ERROR = f'{type(exc).__name__}: {exc}'
+        return None
+
+
+def _decode_token_ids(token_ids):
+    tokenizer = _load_trace_tokenizer()
+    if tokenizer is None:
+        return None
+    try:
+        return [
+            dict(
+                token_id=int(token_id),
+                piece=str(tokenizer.convert_ids_to_tokens([int(token_id)])[0]),
+                text=str(
+                    tokenizer.decode([int(token_id)], skip_special_tokens=False)
+                ),
+            )
+            for token_id in token_ids
+        ]
+    except Exception:
+        return None
+
+
+def _special_token_mask(token_ids, device=None):
+    token_id_list = [int(token_id) for token_id in token_ids]
+    mask = torch.zeros(len(token_id_list), dtype=torch.bool, device=device)
+    tokenizer = _load_trace_tokenizer()
+    if tokenizer is None:
+        return mask
+    try:
+        special_ids = set(int(token_id) for token_id in tokenizer.all_special_ids)
+    except Exception:
+        special_ids = set()
+    if not special_ids:
+        return mask
+    return torch.as_tensor(
+        [token_id in special_ids for token_id in token_id_list],
+        dtype=torch.bool,
+        device=device,
+    )
+
+
+def _suffix_from_first_eos_mask(token_ids, device=None):
+    token_id_list = [int(token_id) for token_id in token_ids]
+    mask = torch.zeros(len(token_id_list), dtype=torch.bool, device=device)
+    tokenizer = _load_trace_tokenizer()
+    if tokenizer is None:
+        return mask
+
+    eos_ids = []
+    try:
+        eos_token_id = getattr(tokenizer, 'eos_token_id', None)
+        if eos_token_id is not None:
+            if isinstance(eos_token_id, Iterable) and not isinstance(
+                eos_token_id, (str, bytes)
+            ):
+                eos_ids.extend(int(token_id) for token_id in eos_token_id)
+            else:
+                eos_ids.append(int(eos_token_id))
+    except Exception:
+        pass
+    try:
+        eos_token_ids = getattr(tokenizer, 'eos_token_ids', None)
+        if eos_token_ids is not None:
+            eos_ids.extend(int(token_id) for token_id in eos_token_ids)
+    except Exception:
+        pass
+
+    eos_id_set = set(eos_ids)
+    if not eos_id_set:
+        return mask
+
+    first_eos_index = None
+    for idx, token_id in enumerate(token_id_list):
+        if token_id in eos_id_set:
+            first_eos_index = idx
+            break
+    if first_eos_index is None:
+        return mask
+
+    mask[first_eos_index:] = True
+    return mask
+
+
+def _eligible_content_mask(token_ids, device=None):
+    token_id_list = [int(token_id) for token_id in token_ids]
+    if not token_id_list:
+        return torch.zeros(0, dtype=torch.bool, device=device)
+    special_mask = _special_token_mask(token_id_list, device=device)
+    eos_suffix_mask = _suffix_from_first_eos_mask(token_id_list, device=device)
+    return ~(special_mask | eos_suffix_mask)
+
+
+def _selected_token_contexts(
+    token_ids,
+    positions,
+    selected_indices,
+    *,
+    radius: int,
+):
+    if token_ids is None:
+        return None
+    token_id_list = list(token_ids)
+    decoded = _decode_token_ids(token_id_list)
+    if decoded is None:
+        return None
+
+    contexts = []
+    for local_idx in _tensor_list(selected_indices) or []:
+        local_idx = int(local_idx)
+        start = max(0, local_idx - radius)
+        end = min(len(token_id_list), local_idx + radius + 1)
+        contexts.append(
+            dict(
+                local_index=local_idx,
+                absolute_position=int(positions[local_idx].item()),
+                focus=decoded[local_idx],
+                window_start=start,
+                window_end=end,
+                window=decoded[start:end],
+            )
+        )
+    return contexts
+
+
+def _effective_remask_runtime(
+    remask_threshold: float,
+    max_repair_tokens: int,
+    net_growth_tokens: int,
+    max_single_block_remask_steps: int,
+):
+    easy_trigger = _env_flag_any(
+        [
+            'SDAR_LMDEPLOY_REMASK_EASY_TRIGGER',
+            'SDAR_REMASK_EASY_TRIGGER',
+        ],
+        False,
+    )
+    threshold_delta = _float_env_any(
+        [
+            'SDAR_LMDEPLOY_REMASK_THRESHOLD_DELTA',
+            'SDAR_REMASK_THRESHOLD_DELTA',
+        ],
+        0.05 if easy_trigger else 0.0,
+    )
+    repair_bonus = _int_env_any(
+        [
+            'SDAR_LMDEPLOY_MAX_REPAIR_TOKENS_BONUS',
+            'SDAR_MAX_REPAIR_TOKENS_BONUS',
+        ],
+        1 if easy_trigger else 0,
+    )
+    step_bonus = _int_env_any(
+        [
+            'SDAR_LMDEPLOY_MAX_SINGLE_BLOCK_REMASK_STEPS_BONUS',
+            'SDAR_MAX_SINGLE_BLOCK_REMASK_STEPS_BONUS',
+        ],
+        4 if easy_trigger else 0,
+    )
+
+    effective_threshold = min(
+        1.0,
+        max(0.0, float(remask_threshold) - float(threshold_delta)),
+    )
+    effective_max_repair_tokens = max(0, int(max_repair_tokens) + int(repair_bonus))
+    effective_net_growth_tokens = min(
+        effective_max_repair_tokens,
+        max(0, int(net_growth_tokens)),
+    )
+    if max_single_block_remask_steps < 0:
+        effective_max_single_block_remask_steps = max_single_block_remask_steps
+    else:
+        effective_max_single_block_remask_steps = max(
+            0,
+            int(max_single_block_remask_steps) + int(step_bonus),
+        )
+
+    return dict(
+        easy_trigger=easy_trigger,
+        threshold_delta=float(threshold_delta),
+        repair_bonus=int(repair_bonus),
+        step_bonus=int(step_bonus),
+        remask_threshold=effective_threshold,
+        max_repair_tokens=effective_max_repair_tokens,
+        net_growth_tokens=effective_net_growth_tokens,
+        max_single_block_remask_steps=effective_max_single_block_remask_steps,
+    )
 
 
 def _append_step_trace(record: dict):
@@ -213,6 +463,8 @@ def reset_remask_trace():
     global _HISTORY_ROLLBACK_COOLDOWN, _HISTORY_ROLLBACK_ACTIVE
     global _HISTORY_REPAIR_STEPS_REMAINING, _SINGLE_BLOCK_REMASK_STEPS
     global _SINGLE_BLOCK_STALL_SIGNATURE, _SINGLE_BLOCK_STALL_COUNT
+    global _LAST_HISTORY_ROLLBACK_OUTPUT_TOKENS
+    global _LAST_GAP_REMASK_ANALYSIS_LOGITS, _LAST_GAP_REMASK_ANALYSIS_MASK
     _STEP_DEBUG_COUNTER = 0
     _HISTORY_ROLLBACK_COOLDOWN = 0
     _HISTORY_ROLLBACK_ACTIVE = 0
@@ -220,12 +472,17 @@ def reset_remask_trace():
     _SINGLE_BLOCK_REMASK_STEPS = 0
     _SINGLE_BLOCK_STALL_SIGNATURE = None
     _SINGLE_BLOCK_STALL_COUNT = 0
+    _LAST_HISTORY_ROLLBACK_OUTPUT_TOKENS = 0
+    _LAST_GAP_REMASK_ANALYSIS_LOGITS = None
+    _LAST_GAP_REMASK_ANALYSIS_MASK = None
     _REMASK_TRACE = dict(
         steps_with_remask=0,
         total_remasked_tokens=0,
         remasked_tokens_per_step=[],
         total_eligible_blocks=0,
         eligible_blocks_per_step=[],
+        eligible_unique_blocks_per_step=[],
+        eligible_block_ids_per_step=[],
         dllm_masked_tokens=0,
         dllm_unmasked_tokens=0,
         dllm_cached_tokens=0,
@@ -243,6 +500,12 @@ def reset_remask_trace():
         history_rollback_events=0,
         history_rollback_tokens=0,
         history_rollback_window_tokens=[],
+        last_history_rollback_output_tokens=0,
+        selected_positions_per_step=[],
+        selected_blocks_per_step=[],
+        aux_analysis_runs=0,
+        aux_analysis_selected_tokens=0,
+        aux_analysis_selected_blocks_per_step=[],
     )
 
 
@@ -260,10 +523,10 @@ def _record_remask(remask_mask: torch.Tensor):
 
 
 def _record_gap_probe(eligible: torch.Tensor, remask_probs: torch.Tensor):
-    eligible_blocks = int(eligible.sum().item())
-    _REMASK_TRACE['total_eligible_blocks'] += eligible_blocks
-    _REMASK_TRACE['eligible_blocks_per_step'].append(eligible_blocks)
-    if eligible_blocks <= 0:
+    eligible_tokens = int(eligible.sum().item())
+    _REMASK_TRACE['total_eligible_blocks'] += eligible_tokens
+    _REMASK_TRACE['eligible_blocks_per_step'].append(eligible_tokens)
+    if eligible_tokens <= 0:
         return
     eligible_probs = remask_probs[eligible]
     if eligible_probs.numel() <= 0:
@@ -311,6 +574,133 @@ def _sample_or_topk(scores: torch.Tensor, budget: int, temperature: float) -> to
         sampled_order = torch.argsort(sampled_scores, descending=True)
         return sampled_idx[sampled_order]
     return torch.argsort(scores, descending=True)[:budget]
+
+
+def _desired_remask_window_tokens(seq_length=None, available=None):
+    if os.getenv('SDAR_ENABLE_REMASK', '1').strip().lower() not in {'1', 'true', 'yes', 'on'}:
+        return 0
+    if os.getenv('SDAR_ENABLE_HISTORY_ROLLBACK', '0').strip().lower() in {'1', 'true', 'yes', 'on'}:
+        return 0
+    block_length = _int_env_any(['SDAR_BLOCK_LENGTH'], 4)
+    commit_window_blocks = _int_env_any(
+        ['SDAR_LMDEPLOY_COMMIT_WINDOW_BLOCKS', 'SDAR_COMMIT_WINDOW_BLOCKS'],
+        1,
+    )
+    commit_budget_tokens = _int_env_any(
+        ['SDAR_LMDEPLOY_COMMIT_BUDGET_TOKENS', 'SDAR_COMMIT_BUDGET_TOKENS'],
+        block_length,
+    )
+    target = max(block_length, int(commit_window_blocks) * block_length)
+    target = min(target, max(block_length, int(commit_budget_tokens)))
+    if seq_length is not None:
+        target = min(target, int(seq_length))
+    if available is not None:
+        target = min(target, int(available))
+    target = max(block_length, int(target))
+    return target
+
+
+def _aux_analysis_enabled() -> bool:
+    value = os.getenv('SDAR_LMDEPLOY_AUX_MULTIBLOCK_ANALYSIS', '')
+    if value:
+        return value.strip().lower() in {'1', 'true', 'yes', 'on'}
+    repair_window_blocks = _int_env_any(
+        ['SDAR_LMDEPLOY_REPAIR_WINDOW_BLOCKS', 'SDAR_REPAIR_WINDOW_BLOCKS'],
+        1,
+    )
+    return repair_window_blocks > 1
+
+
+def _load_aux_analysis_model():
+    global _AUX_ANALYSIS_MODEL, _AUX_ANALYSIS_MODEL_DEVICE
+    global _AUX_ANALYSIS_MODEL_LOAD_FAILED, _AUX_ANALYSIS_MODEL_ERROR
+    if _AUX_ANALYSIS_MODEL is not None:
+        return _AUX_ANALYSIS_MODEL, _AUX_ANALYSIS_MODEL_DEVICE
+    if _AUX_ANALYSIS_MODEL_LOAD_FAILED:
+        return None, None
+
+    model_path = (
+        os.getenv('SDAR_LMDEPLOY_MODEL_PATH', '').strip()
+        or os.getenv('SDAR_MODEL_PATH', '').strip()
+    )
+    if not model_path:
+        _AUX_ANALYSIS_MODEL_LOAD_FAILED = True
+        _AUX_ANALYSIS_MODEL_ERROR = 'missing_model_path'
+        return None, None
+
+    try:
+        from transformers import AutoModelForCausalLM
+
+        # Keep auxiliary analysis completely off the LMDeploy runtime GPU path.
+        # The runtime is sensitive to memory pressure and extra CUDA modules.
+        device = torch.device('cpu')
+        dtype = torch.float32
+        model = AutoModelForCausalLM.from_pretrained(
+            model_path,
+            trust_remote_code=True,
+            torch_dtype=dtype,
+            low_cpu_mem_usage=True,
+            local_files_only=True,
+        )
+        model.to(device=device)
+        model.eval()
+        _AUX_ANALYSIS_MODEL = model
+        _AUX_ANALYSIS_MODEL_DEVICE = device
+        return _AUX_ANALYSIS_MODEL, _AUX_ANALYSIS_MODEL_DEVICE
+    except Exception as exc:
+        _AUX_ANALYSIS_MODEL_LOAD_FAILED = True
+        _AUX_ANALYSIS_MODEL_ERROR = f'{type(exc).__name__}: {exc}'
+        return None, None
+
+
+def _run_auxiliary_multiblock_analysis(
+    token_ids,
+    dllm_mask,
+    *,
+    window_start: int,
+):
+    model, device = _load_aux_analysis_model()
+    if model is None or device is None:
+        return None
+
+    mask_token_id = int(getattr(model.config, 'mask_token_id', -1))
+    if mask_token_id < 0:
+        return None
+
+    token_ids = torch.as_tensor(token_ids, device=device, dtype=torch.long)
+    dllm_mask = torch.as_tensor(dllm_mask, device=device, dtype=torch.long)
+    if token_ids.numel() <= 0 or token_ids.numel() != dllm_mask.numel():
+        return None
+
+    input_ids = token_ids.clone().unsqueeze(0)
+    masked_positions = dllm_mask.eq(0)
+    if masked_positions.any():
+        input_ids[0, masked_positions] = mask_token_id
+    position_ids = torch.arange(
+        int(window_start),
+        int(window_start) + int(token_ids.numel()),
+        device=device,
+        dtype=torch.long,
+    ).unsqueeze(0)
+
+    try:
+        with torch.inference_mode():
+            outputs = model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                output_hidden_states=True,
+                use_cache=False,
+                return_dict=True,
+                logits_to_keep=0,
+            )
+            hidden_states = outputs.hidden_states[-1]
+            scores = model.gap_remask_head(hidden_states).squeeze(0).squeeze(-1).float()
+    except Exception as exc:
+        global _AUX_ANALYSIS_MODEL_ERROR
+        _AUX_ANALYSIS_MODEL_ERROR = f'{type(exc).__name__}: {exc}'
+        return None
+
+    return scores.detach().cpu()
 
 
 def _sequence_ids_from_history_lengths(history_lengths: torch.Tensor) -> torch.Tensor:
@@ -437,6 +827,43 @@ def _patch_sdar_model():
     SDARForCausalLM._sdar_gap_remask_patched = True
 
 
+def _patch_base_model_agent():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    if getattr(BaseModelAgent, '_sdar_gap_remask_analysis_patched', False):
+        return
+
+    original_postprocess_forward_output = BaseModelAgent._postprocess_forward_output
+
+    def _postprocess_forward_output(self, output: dict, inputs):
+        global _LAST_GAP_REMASK_ANALYSIS_LOGITS
+        _LAST_GAP_REMASK_ANALYSIS_LOGITS = None
+        hidden_states = output.get('hidden_states', None)
+        seq_length = output.get('seq_length', inputs.seq_length)
+        if (
+            hidden_states is not None
+            and len(seq_length) == 1
+            and hasattr(self.patched_model, 'get_gap_remask_logits')
+        ):
+            full_hidden = hidden_states[0]
+            desired = _desired_remask_window_tokens(
+                seq_length=int(seq_length[-1].item()),
+                available=int(full_hidden.size(0)),
+            )
+            if desired > 0 and int(full_hidden.size(0)) >= desired:
+                analysis_hidden = full_hidden[-desired:]
+                try:
+                    _LAST_GAP_REMASK_ANALYSIS_LOGITS = self.patched_model.get_gap_remask_logits(
+                        analysis_hidden
+                    ).reshape(-1).float()
+                except Exception:
+                    _LAST_GAP_REMASK_ANALYSIS_LOGITS = None
+        return original_postprocess_forward_output(self, output, inputs)
+
+    BaseModelAgent._postprocess_forward_output = _postprocess_forward_output
+    BaseModelAgent._sdar_gap_remask_analysis_patched = True
+
+
 def _patch_dllm_model_agent_strategy():
     from lmdeploy.pytorch import consts
     from lmdeploy.pytorch.strategies.dllm.model_agent import (
@@ -451,6 +878,12 @@ def _patch_dllm_model_agent_strategy():
     original_slice_extra_inputs = DLLMModelAgentStrategy.slice_extra_inputs
     original_post_sampling = DLLMModelAgentStrategy.post_sampling
     original_stopping_step = DLLMStoppingCriteria.step
+    original_post_sampling_params = inspect.signature(original_post_sampling).parameters
+    supports_gap_remask_logits = 'gap_remask_logits' in original_post_sampling_params
+    supports_post_sampling_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in original_post_sampling_params.values()
+    )
 
     def slice_outputs(self, inputs, seq_length):
         force_tokens = int(_FORCE_FULL_WINDOW_TOKENS or 0)
@@ -459,6 +892,19 @@ def _patch_dllm_model_agent_strategy():
         return original_slice_outputs(self, inputs, seq_length)
 
     def slice_extra_inputs(self, extra_inputs, model_inputs, model_outputs, **kwargs):
+        global _LAST_GAP_REMASK_ANALYSIS_MASK
+        _LAST_GAP_REMASK_ANALYSIS_MASK = None
+        desired = _desired_remask_window_tokens(
+            seq_length=int(model_inputs.seq_length[-1].item()) if len(model_inputs.seq_length) == 1 else None,
+            available=int(extra_inputs.dllm_mask.numel()) if getattr(extra_inputs, 'dllm_mask', None) is not None else None,
+        )
+        if (
+            desired > 0
+            and len(model_inputs.seq_length) == 1
+            and getattr(extra_inputs, 'dllm_mask', None) is not None
+            and int(extra_inputs.dllm_mask.numel()) >= desired
+        ):
+            _LAST_GAP_REMASK_ANALYSIS_MASK = extra_inputs.dllm_mask[-desired:].clone()
         force_tokens = int(_FORCE_FULL_WINDOW_TOKENS or 0)
         if (
             force_tokens > 0
@@ -471,15 +917,22 @@ def _patch_dllm_model_agent_strategy():
             self, extra_inputs, model_inputs, model_outputs, **kwargs
         )
 
-    def post_sampling(self, inputs, logits, next_token_ids, extra_inputs):
+    def post_sampling(self, inputs, logits, next_token_ids, extra_inputs, gap_remask_logits=None, **kwargs):
         global _LAST_GAP_REMASK_LOGITS
+        global _LAST_GAP_REMASK_ANALYSIS_LOGITS, _LAST_GAP_REMASK_ANALYSIS_MASK
         global _HISTORY_ROLLBACK_COOLDOWN, _HISTORY_ROLLBACK_ACTIVE
         global _HISTORY_REPAIR_STEPS_REMAINING
         global _SINGLE_BLOCK_REMASK_STEPS
         global _SINGLE_BLOCK_STALL_SIGNATURE, _SINGLE_BLOCK_STALL_COUNT
 
-        gap_logits = _LAST_GAP_REMASK_LOGITS
+        gap_logits = gap_remask_logits
+        if gap_logits is None:
+            gap_logits = _LAST_GAP_REMASK_LOGITS
         _LAST_GAP_REMASK_LOGITS = None
+        analysis_gap_logits = _LAST_GAP_REMASK_ANALYSIS_LOGITS
+        analysis_dllm_mask = _LAST_GAP_REMASK_ANALYSIS_MASK
+        _LAST_GAP_REMASK_ANALYSIS_LOGITS = None
+        _LAST_GAP_REMASK_ANALYSIS_MASK = None
         _REMASK_TRACE['get_logits_hook_steps'] += 1
 
         if gap_logits is None or extra_inputs is None or getattr(extra_inputs, 'dllm_mask', None) is None:
@@ -518,12 +971,18 @@ def _patch_dllm_model_agent_strategy():
                 )
             )
 
+        original_kwargs = {}
+        if supports_gap_remask_logits:
+            original_kwargs['gap_remask_logits'] = gap_logits
+        if supports_post_sampling_kwargs and kwargs:
+            original_kwargs.update(kwargs)
         next_token_ids, extra_inputs = original_post_sampling(
             self,
             inputs,
             logits,
             next_token_ids,
             extra_inputs,
+            **original_kwargs,
         )
 
         if extra_inputs is None or getattr(extra_inputs, 'dllm_mask', None) is None:
@@ -533,6 +992,15 @@ def _patch_dllm_model_agent_strategy():
             dllm_mask = pre_dllm_mask
             if dllm_mask is None or dllm_mask.numel() <= 0:
                 return next_token_ids, extra_inputs
+            remask_analysis_mask = dllm_mask
+            remask_analysis_logits = gap_logits
+            if (
+                analysis_gap_logits is not None
+                and analysis_dllm_mask is not None
+                and int(analysis_gap_logits.numel()) == int(analysis_dllm_mask.numel())
+            ):
+                remask_analysis_logits = analysis_gap_logits.reshape(-1)
+                remask_analysis_mask = analysis_dllm_mask
 
             input_ids = inputs.input_ids
             input_ids = self.slice_outputs(input_ids.flatten(), inputs.seq_length)
@@ -546,47 +1014,28 @@ def _patch_dllm_model_agent_strategy():
                     history_lengths is not None
                     and seq_lengths is not None
                     and len(history_lengths) == len(seq_lengths)
-                    and len(history_lengths) > 0
+                    and len(history_lengths) == 1
                 ):
-                    ranges = []
-                    remaining = int(dllm_mask.numel())
-                    for hist_len, seq_len in zip(
-                        history_lengths.tolist(),
-                        seq_lengths.tolist(),
-                    ):
-                        if remaining <= 0:
-                            break
-                        end = int(hist_len) + int(seq_len)
-                        take = min(remaining, int(seq_len), int(self.block_size))
-                        start = max(int(hist_len), end - take)
-                        ranges.append(
-                            torch.arange(
-                                start,
-                                end,
-                                device=dllm_mask.device,
-                                dtype=torch.long,
-                            )
-                        )
-                        remaining -= take
-                    if ranges:
-                        position_ids = torch.cat(ranges, dim=0)[-int(dllm_mask.numel()):]
-                    else:
-                        position_ids = torch.arange(
-                            dllm_mask.numel(),
-                            device=dllm_mask.device,
-                            dtype=torch.long,
-                        )
+                    end = int(history_lengths[0].item()) + int(seq_lengths[0].item())
+                    analysis_len = int(remask_analysis_mask.numel())
+                    start = max(0, end - analysis_len)
+                    position_ids = torch.arange(
+                        start,
+                        end,
+                        device=remask_analysis_mask.device,
+                        dtype=torch.long,
+                    )
                 else:
                     position_ids = torch.arange(
-                        dllm_mask.numel(),
-                        device=dllm_mask.device,
+                        remask_analysis_mask.numel(),
+                        device=remask_analysis_mask.device,
                         dtype=torch.long,
                     )
 
-            if gap_logits.numel() != dllm_mask.numel():
+            if remask_analysis_logits.numel() != remask_analysis_mask.numel():
                 _REMASK_TRACE['gap_logits_shape_mismatch_steps'] += 1
                 return next_token_ids, extra_inputs
-            gap_logits = gap_logits.reshape(-1)
+            remask_analysis_logits = remask_analysis_logits.reshape(-1)
 
             remask_threshold = _float_env_any(
                 ['SDAR_LMDEPLOY_REPAIR_THRESHOLD', 'SDAR_REMASK_THRESHOLD'],
@@ -619,12 +1068,24 @@ def _patch_dllm_model_agent_strategy():
                 ],
                 1,
             )
+            effective_runtime = _effective_remask_runtime(
+                remask_threshold=remask_threshold,
+                max_repair_tokens=max_repair_tokens,
+                net_growth_tokens=net_growth_tokens,
+                max_single_block_remask_steps=max_single_block_remask_steps,
+            )
+            remask_threshold = effective_runtime['remask_threshold']
+            max_repair_tokens = effective_runtime['max_repair_tokens']
+            net_growth_tokens = effective_runtime['net_growth_tokens']
+            max_single_block_remask_steps = effective_runtime[
+                'max_single_block_remask_steps'
+            ]
             history_rollback_enabled = os.getenv(
                 'SDAR_ENABLE_HISTORY_ROLLBACK',
                 '0',
             ).strip().lower() in {'1', 'true', 'yes', 'on'}
 
-            active_window_tokens = int(dllm_mask.numel())
+            active_window_tokens = int(remask_analysis_mask.numel())
             if (
                 history_rollback_enabled
                 and repair_window_blocks > 1
@@ -712,16 +1173,42 @@ def _patch_dllm_model_agent_strategy():
 
             block_length = int(self.block_size)
             current_blocks = torch.div(position_ids, block_length, rounding_mode='floor')
-            remask_probs = torch.sigmoid(gap_logits.float())
-            editable_visible = (dllm_mask == consts.DLLM_UNMASKED) | (dllm_mask == consts.DLLM_CACHED)
-            _record_dllm_mask_counts(dllm_mask, editable_visible)
+            remask_probs = torch.sigmoid(remask_analysis_logits.float())
+            editable_visible = (remask_analysis_mask == consts.DLLM_UNMASKED) | (remask_analysis_mask == consts.DLLM_CACHED)
+            _record_dllm_mask_counts(remask_analysis_mask, editable_visible)
+            content_eligible = torch.ones_like(editable_visible, dtype=torch.bool)
+            flat_next_token_ids = next_token_ids.reshape(-1) if next_token_ids is not None else None
+            if (
+                flat_next_token_ids is not None
+                and int(flat_next_token_ids.numel()) == int(position_ids.numel())
+            ):
+                content_eligible = _eligible_content_mask(
+                    _tensor_list(flat_next_token_ids) or [],
+                    device=editable_visible.device,
+                )
+            elif (
+                input_ids is not None
+                and int(input_ids.numel()) == int(position_ids.numel())
+            ):
+                content_eligible = _eligible_content_mask(
+                    _tensor_list(input_ids) or [],
+                    device=editable_visible.device,
+                )
 
             eligible = (
                 editable_visible
+                & content_eligible
                 & (current_blocks >= repair_start_block)
             )
             _record_pre_step_state(eligible, True)
             _record_gap_probe(eligible, remask_probs)
+            eligible_blocks = torch.unique(current_blocks[eligible]) if eligible.any() else current_blocks.new_empty((0,))
+            _REMASK_TRACE.setdefault('eligible_unique_blocks_per_step', []).append(
+                int(eligible_blocks.numel())
+            )
+            _REMASK_TRACE.setdefault('eligible_block_ids_per_step', []).append(
+                eligible_blocks.tolist()
+            )
 
             candidate_mask = eligible & (remask_probs >= remask_threshold)
             if candidate_mask.sum().item() <= 0:
@@ -734,42 +1221,108 @@ def _patch_dllm_model_agent_strategy():
                 return next_token_ids, extra_inputs
 
             selected_indices = candidate_indices[selected_local]
+            selected_positions = position_ids[selected_indices]
+            selected_blocks = current_blocks[selected_indices]
+            runtime_len = int(dllm_mask.numel())
+            analysis_len = int(remask_analysis_mask.numel())
+            runtime_start = max(0, analysis_len - runtime_len)
+            runtime_selected = selected_indices[selected_indices >= runtime_start] - runtime_start
             remask_mask = torch.zeros_like(dllm_mask, dtype=torch.bool)
-            remask_mask[selected_indices] = True
-            _record_remask(remask_mask)
+            if runtime_selected.numel() > 0:
+                remask_mask[runtime_selected] = True
+                _record_remask(remask_mask)
 
-            dllm_mask = dllm_mask.clone()
-            dllm_mask[remask_mask] = consts.DLLM_MASKED
-            extra_inputs.dllm_mask = dllm_mask
+                dllm_mask = dllm_mask.clone()
+                dllm_mask[remask_mask] = consts.DLLM_MASKED
+                extra_inputs.dllm_mask = dllm_mask
             _REMASK_TRACE['gap_logits_set_steps'] += 1
+            _REMASK_TRACE.setdefault('selected_positions_per_step', []).append(
+                selected_positions.tolist()
+            )
+            _REMASK_TRACE.setdefault('selected_blocks_per_step', []).append(
+                selected_blocks.tolist()
+            )
             if repair_window_blocks > 1:
                 _HISTORY_REPAIR_STEPS_REMAINING = max(0, _HISTORY_REPAIR_STEPS_REMAINING - 1)
-            if not history_rollback_enabled:
+            if not history_rollback_enabled and runtime_selected.numel() > 0:
                 _SINGLE_BLOCK_REMASK_STEPS += 1
 
             debug_flag = os.getenv('SDAR_LMDEPLOY_GAP_REMASK_DEBUG', '').strip().lower()
             if debug_flag in {'1', 'true', 'yes', 'on'}:
                 global _STEP_DEBUG_COUNTER
                 _STEP_DEBUG_COUNTER += 1
+                selected_token_ids = None
+                candidate_token_ids = None
+                if input_ids is not None and int(input_ids.numel()) == int(remask_analysis_mask.numel()):
+                    selected_token_ids = _tensor_list(input_ids[selected_indices])
+                    candidate_token_ids = _tensor_list(input_ids[candidate_indices])
+                selected_next_token_ids = None
+                candidate_next_token_ids = None
+                if (
+                    flat_next_token_ids is not None
+                    and int(flat_next_token_ids.numel()) == int(remask_analysis_mask.numel())
+                ):
+                    selected_next_token_ids = _tensor_list(flat_next_token_ids[selected_indices])
+                    candidate_next_token_ids = _tensor_list(flat_next_token_ids[candidate_indices])
+                context_source_token_ids = None
+                if (
+                    flat_next_token_ids is not None
+                    and int(flat_next_token_ids.numel()) == int(position_ids.numel())
+                ):
+                    context_source_token_ids = _tensor_list(flat_next_token_ids)
+                elif (
+                    input_ids is not None
+                    and int(input_ids.numel()) == int(position_ids.numel())
+                ):
+                    context_source_token_ids = _tensor_list(input_ids)
+                selected_contexts = _selected_token_contexts(
+                    context_source_token_ids,
+                    position_ids,
+                    selected_indices,
+                    radius=_int_env_any(
+                        [
+                            'SDAR_LMDEPLOY_REMASK_CONTEXT_RADIUS',
+                            'SDAR_REMASK_CONTEXT_RADIUS',
+                        ],
+                        4,
+                    ),
+                )
                 _append_step_trace(
                     dict(
                         step=_STEP_DEBUG_COUNTER,
+                        event='runtime_remask',
+                        easy_trigger=effective_runtime['easy_trigger'],
+                        threshold_delta=effective_runtime['threshold_delta'],
+                        repair_bonus=effective_runtime['repair_bonus'],
+                        step_bonus=effective_runtime['step_bonus'],
                         remask_threshold=remask_threshold,
                         repair_start_block=repair_start_block,
                         max_repair_tokens=max_repair_tokens,
                         net_growth_tokens=net_growth_tokens,
                         policy_temperature=policy_temperature,
                         candidate_count=int(candidate_indices.numel()),
+                        candidate_positions=_tensor_list(position_ids[candidate_indices]),
+                        candidate_blocks=_tensor_list(current_blocks[candidate_indices]),
+                        candidate_token_ids=candidate_token_ids,
+                        candidate_next_token_ids=candidate_next_token_ids,
+                        candidate_logits=_tensor_list(remask_analysis_logits[candidate_indices].float()),
+                        candidate_probs=_tensor_list(remask_probs[candidate_indices].float()),
                         selected_count=int(selected_indices.numel()),
-                        selected_positions=position_ids[selected_indices].tolist(),
-                        selected_blocks=current_blocks[selected_indices].tolist(),
+                        selected_positions=selected_positions.tolist(),
+                        selected_blocks=selected_blocks.tolist(),
+                        selected_token_ids=selected_token_ids,
+                        selected_next_token_ids=selected_next_token_ids,
+                        selected_logits=_tensor_list(remask_analysis_logits[selected_indices].float()),
+                        selected_probs=_tensor_list(remask_probs[selected_indices].float()),
+                        selected_contexts=selected_contexts,
                         dllm_mask_shape=_tensor_shape(dllm_mask),
-                        gap_logits_shape=_tensor_shape(gap_logits),
+                        gap_logits_shape=_tensor_shape(remask_analysis_logits),
                         dllm_masked_tokens=int(dllm_mask.eq(consts.DLLM_MASKED).sum().item()),
                         dllm_unmasked_tokens=int(dllm_mask.eq(consts.DLLM_UNMASKED).sum().item()),
                         dllm_cached_tokens=int(dllm_mask.eq(consts.DLLM_CACHED).sum().item()),
                         editable_visible_tokens=int(editable_visible.sum().item()),
                         eligible_tokens=int(eligible.sum().item()),
+                        runtime_selected_count=int(runtime_selected.numel()),
                     )
                 )
         except Exception:
@@ -830,6 +1383,7 @@ def _patch_dllm_sequence_strategy():
         global _HISTORY_ROLLBACK_COOLDOWN, _HISTORY_ROLLBACK_ACTIVE
         global _HISTORY_REPAIR_STEPS_REMAINING
         global _FORCE_FULL_WINDOW_TOKENS
+        global _LAST_HISTORY_ROLLBACK_OUTPUT_TOKENS
         debug_flag = os.getenv('SDAR_LMDEPLOY_GAP_REMASK_DEBUG', '').strip().lower()
         batch_size = len(running)
         response_trim_by_session = {}
@@ -939,13 +1493,6 @@ def _patch_dllm_sequence_strategy():
         if not remask_enabled:
             return
 
-        history_rollback_enabled = os.getenv(
-            'SDAR_ENABLE_HISTORY_ROLLBACK',
-            '0',
-        ).strip().lower() in {'1', 'true', 'yes', 'on'}
-        if not history_rollback_enabled:
-            return
-
         repair_window_blocks = _int_env_any(
             ['SDAR_LMDEPLOY_REPAIR_WINDOW_BLOCKS', 'SDAR_REPAIR_WINDOW_BLOCKS'],
             1,
@@ -961,6 +1508,14 @@ def _patch_dllm_sequence_strategy():
         if repair_window_blocks <= 1 or max_repair_tokens <= 0:
             return
 
+        history_rollback_enabled = os.getenv(
+            'SDAR_ENABLE_HISTORY_ROLLBACK',
+            '0',
+        ).strip().lower() in {'1', 'true', 'yes', 'on'}
+        enable_aux_multiblock = (
+            not history_rollback_enabled
+            and _aux_analysis_enabled()
+        )
         block_size = int(self.block_size)
         history_window_tokens = max(0, int(repair_window_blocks - 1)) * block_size
         for msg in running:
@@ -990,9 +1545,21 @@ def _patch_dllm_sequence_strategy():
                     )
                 continue
 
+            repair_start_block = _int_env_any(
+                ['SDAR_LMDEPLOY_REPAIR_START_BLOCK', 'SDAR_REMASK_START_BLOCK'],
+                0,
+            )
+            remask_threshold = _float_env_any(
+                ['SDAR_LMDEPLOY_REPAIR_THRESHOLD', 'SDAR_REMASK_THRESHOLD'],
+                0.5,
+            )
+            policy_temperature = _float_env_any(
+                ['SDAR_LMDEPLOY_POLICY_TEMPERATURE', 'SDAR_POLICY_TEMPERATURE'],
+                0.0,
+            )
             prompt_floor = getattr(msg, '_sdar_gap_prompt_floor', None)
             if prompt_floor is None:
-                estimated_prompt_floor = max(0, output_start_pos - block_size)
+                estimated_prompt_floor = max(0, output_start_pos)
                 if estimated_prompt_floor <= 0:
                     estimated_prompt_floor = max(0, num_valid_ids - num_history_ids)
                 prompt_floor = min(num_history_ids, estimated_prompt_floor)
@@ -1000,7 +1567,124 @@ def _patch_dllm_sequence_strategy():
             else:
                 prompt_floor = int(prompt_floor)
 
+            aux_selected_positions = None
+            aux_selected_blocks = None
             rollback_start = max(prompt_floor, num_history_ids - history_window_tokens)
+            if enable_aux_multiblock:
+                analysis_window_tokens = max(
+                    block_size,
+                    int(repair_window_blocks) * block_size,
+                )
+                analysis_start = max(prompt_floor, num_all_ids - analysis_window_tokens)
+                analysis_token_ids = msg.all_ids[analysis_start:num_all_ids]
+                analysis_dllm_mask = msg.all_dllm_mask[analysis_start:num_all_ids]
+                analysis_scores = _run_auxiliary_multiblock_analysis(
+                    analysis_token_ids,
+                    analysis_dllm_mask,
+                    window_start=analysis_start,
+                )
+                if (
+                    analysis_scores is None
+                    and debug_flag in {'1', 'true', 'yes', 'on'}
+                ):
+                    _append_step_trace(
+                        dict(
+                            event='aux_multiblock_analysis_skip',
+                            reason='analysis_unavailable',
+                            model_error=_AUX_ANALYSIS_MODEL_ERROR,
+                            analysis_start=analysis_start,
+                            analysis_end=num_all_ids,
+                            analysis_tokens=int(len(analysis_token_ids)),
+                        )
+                    )
+                if analysis_scores is not None and int(analysis_scores.numel()) == int(len(analysis_dllm_mask)):
+                    _REMASK_TRACE['aux_analysis_runs'] += 1
+                    positions = torch.arange(
+                        analysis_start,
+                        num_all_ids,
+                        dtype=torch.long,
+                    )
+                    blocks = torch.div(positions, block_size, rounding_mode='floor')
+                    editable_visible = torch.as_tensor(
+                        analysis_dllm_mask != consts.DLLM_MASKED,
+                        dtype=torch.bool,
+                    )
+                    content_eligible = _eligible_content_mask(
+                        analysis_token_ids,
+                        device=editable_visible.device,
+                    )
+                    old_history = positions < num_history_ids
+                    eligible = (
+                        editable_visible
+                        & content_eligible
+                        & old_history
+                        & (blocks >= repair_start_block)
+                    )
+                    candidate_mask = eligible & (
+                        torch.sigmoid(analysis_scores.float()) >= remask_threshold
+                    )
+                    if candidate_mask.any():
+                        candidate_indices = torch.nonzero(
+                            candidate_mask, as_tuple=False
+                        ).flatten()
+                        candidate_scores = analysis_scores[candidate_indices]
+                        selected_local = _sample_or_topk(
+                            candidate_scores,
+                            int(max_repair_tokens),
+                            float(policy_temperature),
+                        )
+                        if selected_local.numel() > 0:
+                            selected_indices = candidate_indices[selected_local]
+                            aux_selected_positions = positions[selected_indices]
+                            aux_selected_blocks = blocks[selected_indices]
+                            _REMASK_TRACE['aux_analysis_selected_tokens'] += int(
+                                aux_selected_positions.numel()
+                            )
+                            _REMASK_TRACE.setdefault(
+                                'aux_analysis_selected_blocks_per_step', []
+                            ).append(aux_selected_blocks.tolist())
+                            rollback_start = max(
+                                prompt_floor,
+                                int(aux_selected_blocks.min().item()) * block_size,
+                            )
+                            if debug_flag in {'1', 'true', 'yes', 'on'}:
+                                _append_step_trace(
+                                    dict(
+                                        event='aux_multiblock_analysis',
+                                        analysis_start=analysis_start,
+                                        analysis_end=num_all_ids,
+                                        analysis_tokens=int(len(analysis_token_ids)),
+                                        eligible_tokens=int(eligible.sum().item()),
+                                        candidate_count=int(candidate_indices.numel()),
+                                        candidate_positions=_tensor_list(positions[candidate_indices]),
+                                        candidate_blocks=_tensor_list(blocks[candidate_indices]),
+                                        candidate_token_ids=[
+                                            int(analysis_token_ids[int(i)])
+                                            for i in candidate_indices.detach().cpu().tolist()
+                                        ],
+                                        candidate_logits=_tensor_list(analysis_scores[candidate_indices].float()),
+                                        candidate_probs=_tensor_list(
+                                            torch.sigmoid(analysis_scores[candidate_indices].float())
+                                        ),
+                                        selected_positions=aux_selected_positions.tolist(),
+                                        selected_blocks=aux_selected_blocks.tolist(),
+                                        selected_token_ids=[
+                                            int(analysis_token_ids[int(i)])
+                                            for i in selected_indices.detach().cpu().tolist()
+                                        ],
+                                        selected_logits=_tensor_list(analysis_scores[selected_indices].float()),
+                                        selected_probs=_tensor_list(
+                                            torch.sigmoid(analysis_scores[selected_indices].float())
+                                        ),
+                                        rollback_start=rollback_start,
+                                        repair_start_block=repair_start_block,
+                                        remask_threshold=remask_threshold,
+                                    )
+                                )
+
+            if not history_rollback_enabled and aux_selected_positions is None:
+                continue
+
             if rollback_start >= num_history_ids:
                 _HISTORY_ROLLBACK_ACTIVE = 0
                 if debug_flag in {'1', 'true', 'yes', 'on'}:
@@ -1069,7 +1753,13 @@ def _patch_dllm_sequence_strategy():
             )
             msg.num_new_tokens = old_num_new_tokens
             msg.set_step(rollback_start)
-            msg.history_dllm_mask[rollback_start:old_num_all_ids] = consts.DLLM_UNMASKED
+            reopen_mask = msg.history_dllm_mask[rollback_start:old_num_all_ids].copy()
+            reopen_mask[reopen_mask == consts.DLLM_CACHED] = consts.DLLM_UNMASKED
+            msg.history_dllm_mask[rollback_start:old_num_all_ids] = reopen_mask
+            if aux_selected_positions is not None and aux_selected_positions.numel() > 0:
+                msg.history_dllm_mask[
+                    aux_selected_positions.detach().cpu().numpy()
+                ] = consts.DLLM_MASKED
             msg._sdar_gap_last_history_rollback = rollback_key
             msg._sdar_gap_force_prefill = True
             _PENDING_PREFILL_WINDOW_BY_SESSION[int(getattr(msg, 'session_id', -1))] = int(
@@ -1087,6 +1777,12 @@ def _patch_dllm_sequence_strategy():
                     1,
                 ),
             )
+            rollback_output_tokens = max(
+                0,
+                old_num_all_ids - max(rollback_start, output_start_pos),
+            )
+            _LAST_HISTORY_ROLLBACK_OUTPUT_TOKENS = int(rollback_output_tokens)
+            _REMASK_TRACE['last_history_rollback_output_tokens'] = int(rollback_output_tokens)
             _record_history_rollback(old_num_all_ids - rollback_start)
 
             if debug_flag in {'1', 'true', 'yes', 'on'}:
@@ -1107,6 +1803,7 @@ def _patch_dllm_sequence_strategy():
                         history_window_tokens=history_window_tokens,
                         rollback_start=rollback_start,
                         rollback_tokens=old_num_all_ids - rollback_start,
+                        rollback_output_tokens=rollback_output_tokens,
                         repair_window_blocks=repair_window_blocks,
                         repair_steps_remaining=_HISTORY_REPAIR_STEPS_REMAINING,
                     )
@@ -1291,6 +1988,7 @@ def apply_gap_remask_patch():
         return
     _patch_strategy_parser()
     _patch_sdar_model()
+    _patch_base_model_agent()
     _patch_dllm_model_agent_strategy()
     _patch_dllm_sequence_strategy()
     _patch_engine_loop()

@@ -259,6 +259,22 @@ class BaseModelArguments:
         default=None,
         metadata={"help": "Soft-label epsilon for REMEDI-style GAP remask SFT supervision."},
     )
+    gap_remask_ranking_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Relative weight applied to the GAP remask pairwise ranking loss."},
+    )
+    gap_remask_ranking_margin: Optional[float] = field(
+        default=None,
+        metadata={"help": "Margin used by the GAP remask pairwise ranking loss."},
+    )
+    gap_remask_action_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Relative weight applied to threshold-aware GAP remask action supervision."},
+    )
+    gap_remask_action_margin: Optional[float] = field(
+        default=None,
+        metadata={"help": "Margin around the remask threshold used by threshold-aware action supervision."},
+    )
     gap_remask_adv_warmup_ratio: Optional[float] = field(
         default=None,
         metadata={"help": "Legacy GAP remask advantage warmup ratio kept for backward-compatible config parsing."},

@@ -127,6 +127,9 @@ summarizer = gsm8k_summarizer
 
 for dataset in datasets:
     dataset['infer_cfg']['inferencer']['batch_size'] = INFER_BATCH_SIZE
+    test_range = _os.environ.get('SDAR_TEST_RANGE')
+    if test_range:
+        dataset['reader_cfg']['test_range'] = test_range
 
 dllm_unmasking_strategy = (
     'low_confidence_dynamic'

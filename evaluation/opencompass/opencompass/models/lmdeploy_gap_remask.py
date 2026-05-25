@@ -29,6 +29,12 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
             '1', 'true', 'yes', 'on'
         }
 
+    @staticmethod
+    def _force_base_generate_for_history() -> bool:
+        return os.getenv('SDAR_HISTORY_USE_BASE_GENERATE', '1').strip().lower() in {
+            '1', 'true', 'yes', 'on'
+        }
+
     def _append_remask_trace(self, inputs, outputs, max_out_len):
         trace_path = os.getenv('SDAR_LMDEPLOY_REMASK_TRACE_PATH', '').strip()
         if not trace_path:
@@ -49,6 +55,19 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
             net_growth_tokens=os.getenv('SDAR_LMDEPLOY_NET_GROWTH_TOKENS', ''),
             policy_temperature=os.getenv('SDAR_LMDEPLOY_POLICY_TEMPERATURE', ''),
             repair_start_block=os.getenv('SDAR_LMDEPLOY_REPAIR_START_BLOCK', ''),
+            easy_trigger=os.getenv('SDAR_LMDEPLOY_REMASK_EASY_TRIGGER', ''),
+            remask_threshold_delta=os.getenv(
+                'SDAR_LMDEPLOY_REMASK_THRESHOLD_DELTA',
+                '',
+            ),
+            max_repair_tokens_bonus=os.getenv(
+                'SDAR_LMDEPLOY_MAX_REPAIR_TOKENS_BONUS',
+                '',
+            ),
+            max_single_block_remask_steps_bonus=os.getenv(
+                'SDAR_LMDEPLOY_MAX_SINGLE_BLOCK_REMASK_STEPS_BONUS',
+                '',
+            ),
             gap_remask_head_loaded=marker_loaded or gap_remask_head_loaded(),
             gap_remask_head_marker_path=marker_path,
             steps_with_remask=trace['steps_with_remask'],
@@ -79,6 +98,56 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
         with open(trace_path, 'a', encoding='utf-8') as f:
             f.write(json.dumps(record, ensure_ascii=True) + '\n')
 
+    def _append_stream_debug(self, record: dict):
+        path = os.getenv('SDAR_LMDEPLOY_STREAM_DEBUG_PATH', '').strip()
+        if not path:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(record, ensure_ascii=True) + '\n')
+
+    def _decode_stream_tokens(self, token_ids: list[int], sampling_kwargs) -> str:
+        if not token_ids:
+            return ''
+        tokenizer = getattr(self.pipe.async_engine, 'tokenizer', None)
+        if tokenizer is None:
+            return ''
+        return tokenizer.decode(
+            token_ids,
+            skip_special_tokens=sampling_kwargs.skip_special_tokens,
+        )
+
+    def _update_stream_tokens(
+        self,
+        output_token_ids: list[int],
+        item,
+        sampling_kwargs,
+        seen_history_rollback_events: int,
+    ):
+        current_trace = get_remask_trace()
+        current_history_rollback_events = int(
+            current_trace.get('history_rollback_events', 0)
+        )
+        if current_history_rollback_events > seen_history_rollback_events:
+            rewind_tokens = int(
+                current_trace.get('last_history_rollback_output_tokens', 0) or 0
+            )
+            if rewind_tokens > 0:
+                del output_token_ids[-rewind_tokens:]
+            seen_history_rollback_events = current_history_rollback_events
+
+        target_gen_len = int(getattr(item, 'generate_token_len', 0) or 0)
+        if target_gen_len < len(output_token_ids):
+            del output_token_ids[target_gen_len:]
+
+        token_ids = list(getattr(item, 'token_ids', None) or [])
+        needed = max(0, target_gen_len - len(output_token_ids))
+        if needed > 0 and token_ids:
+            output_token_ids.extend(token_ids[:needed])
+
+        response_text = self._decode_stream_tokens(output_token_ids, sampling_kwargs)
+        return response_text, token_ids, seen_history_rollback_events
+
     def _configure_gap_runtime(self, added_model_kwargs: dict):
         remask_enabled = self._remask_enabled()
         if not remask_enabled:
@@ -100,6 +169,13 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
                 added_model_kwargs.get('dllm_confidence_threshold', 0.95),
             )
         )
+        block_length = int(os.getenv('SDAR_BLOCK_LENGTH', '4') or 4)
+        commit_window_blocks = int(
+            added_model_kwargs.pop('commit_window_blocks', 4)
+        )
+        commit_budget_tokens = int(
+            added_model_kwargs.pop('commit_budget_tokens', block_length)
+        )
 
         if remask_enabled:
             repair_threshold = added_model_kwargs.pop(
@@ -111,20 +187,31 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
                 'repair_start_block',
                 added_model_kwargs.pop('gap_remask_start_block', 0),
             )
+            repair_window_blocks = int(
+                added_model_kwargs.pop('repair_window_blocks', 8)
+            )
         else:
             repair_threshold = 2.0
             max_repair_tokens = 0
             repair_start_block = 1 << 30
+            repair_window_blocks = 1
+
+        if repair_window_blocks > 1:
+            commit_window_blocks = max(commit_window_blocks, repair_window_blocks)
+            commit_budget_tokens = max(
+                commit_budget_tokens,
+                commit_window_blocks * block_length,
+            )
 
         os.environ['SDAR_LMDEPLOY_REPAIR_THRESHOLD'] = str(repair_threshold)
         os.environ['SDAR_LMDEPLOY_COMMIT_WINDOW_BLOCKS'] = str(
-            added_model_kwargs.pop('commit_window_blocks', 4)
+            commit_window_blocks
         )
         os.environ['SDAR_LMDEPLOY_COMMIT_BUDGET_TOKENS'] = str(
-            added_model_kwargs.pop('commit_budget_tokens', 4)
+            commit_budget_tokens
         )
         os.environ['SDAR_LMDEPLOY_REPAIR_WINDOW_BLOCKS'] = str(
-            added_model_kwargs.pop('repair_window_blocks', 8)
+            repair_window_blocks
         )
         os.environ['SDAR_LMDEPLOY_MAX_REPAIR_TOKENS'] = str(max_repair_tokens)
         os.environ['SDAR_LMDEPLOY_NET_GROWTH_TOKENS'] = str(
@@ -137,6 +224,26 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
             )
         )
         os.environ['SDAR_LMDEPLOY_REPAIR_START_BLOCK'] = str(repair_start_block)
+
+        # Stable fallback for multi-block configs: keep the proven single-block
+        # generation path, but permit multiple consecutive remask events so the
+        # policy can act across several decode blocks. The dedicated history-
+        # rollback runtime remains opt-in because that path is still fragile.
+        if repair_window_blocks > 1:
+            history_enabled = (
+                os.getenv('SDAR_ENABLE_HISTORY_ROLLBACK', '0').strip().lower()
+                in {'1', 'true', 'yes', 'on'}
+            )
+            if not history_enabled:
+                if os.getenv('SDAR_LMDEPLOY_MAX_SINGLE_BLOCK_REMASK_STEPS') is None:
+                    os.environ['SDAR_LMDEPLOY_MAX_SINGLE_BLOCK_REMASK_STEPS'] = str(
+                        max(1, repair_window_blocks)
+                    )
+                if os.getenv('SDAR_LMDEPLOY_MAX_SINGLE_BLOCK_STALL_STEPS') is None:
+                    os.environ['SDAR_LMDEPLOY_MAX_SINGLE_BLOCK_STALL_STEPS'] = str(
+                        max(32, repair_window_blocks * 8)
+                    )
+
         return remask_enabled
 
     def _load_model(self, path: str, added_model_kwargs: dict = dict()):
@@ -207,11 +314,14 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
                 sequence_end=True,
                 do_preprocess=False,
             )
-            response_parts = []
+            response_text = ''
+            output_token_ids = []
             last_gen_len = 0
             synthetic_finish = False
             consecutive_timeouts = 0
             next_future = None
+            chunk_index = 0
+            seen_history_rollback_events = 0
             try:
                 while True:
                     next_future = asyncio.run_coroutine_threadsafe(agen.__anext__(), loop)
@@ -230,7 +340,24 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
                             else:
                                 consecutive_timeouts = 0
                                 if item.response:
-                                    response_parts.append(item.response)
+                                    response_text, token_ids, seen_history_rollback_events = self._update_stream_tokens(
+                                        output_token_ids,
+                                        item,
+                                        sampling_kwargs,
+                                        seen_history_rollback_events,
+                                    )
+                                    chunk_index += 1
+                                    self._append_stream_debug(
+                                        dict(
+                                            session_id=session.session_id,
+                                            chunk_index=chunk_index,
+                                            phase='timeout_done',
+                                            generate_token_len=int(getattr(item, 'generate_token_len', 0) or 0),
+                                            finish_reason=getattr(item, 'finish_reason', None),
+                                            response=str(item.response),
+                                            token_ids=token_ids,
+                                        )
+                                    )
                                 last_gen_len = max(
                                     last_gen_len,
                                     int(getattr(item, 'generate_token_len', 0) or 0),
@@ -260,7 +387,24 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
 
                     consecutive_timeouts = 0
                     if item.response:
-                        response_parts.append(item.response)
+                        response_text, token_ids, seen_history_rollback_events = self._update_stream_tokens(
+                            output_token_ids,
+                            item,
+                            sampling_kwargs,
+                            seen_history_rollback_events,
+                        )
+                        chunk_index += 1
+                        self._append_stream_debug(
+                            dict(
+                                session_id=session.session_id,
+                                chunk_index=chunk_index,
+                                phase='normal',
+                                generate_token_len=int(getattr(item, 'generate_token_len', 0) or 0),
+                                finish_reason=getattr(item, 'finish_reason', None),
+                                response=str(item.response),
+                                token_ids=token_ids,
+                            )
+                        )
                     last_gen_len = max(
                         last_gen_len,
                         int(getattr(item, 'generate_token_len', 0) or 0),
@@ -289,7 +433,7 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
                     session.session_id,
                     last_gen_len,
                 )
-            outputs.append(''.join(response_parts))
+            outputs.append(response_text)
 
         return outputs
 
@@ -303,7 +447,10 @@ class LMDeployGapRemaskwithChatTemplate(LMDeploywithChatTemplate):
             )
 
         reset_remask_trace()
-        use_base_generate = not self._history_rollback_enabled()
+        use_base_generate = (
+            not self._history_rollback_enabled()
+            or self._force_base_generate_for_history()
+        )
         debug_flag = os.getenv('SDAR_LMDEPLOY_GAP_REMASK_DEBUG', '').strip().lower()
         if debug_flag in {'1', 'true', 'yes', 'on'}:
             prompt_lens = [len(str(item)) for item in inputs]

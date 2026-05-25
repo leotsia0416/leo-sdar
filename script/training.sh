@@ -712,6 +712,10 @@ for _config_key, _env_key, _default in (
     ("gap_remask_warmup_top_k", "TRAIN_GAP_REMASK_WARMUP_TOP_K", "50"),
     ("gap_remask_warmup_top_p", "TRAIN_GAP_REMASK_WARMUP_TOP_P", "1.0"),
     ("gap_remask_warmup_temperature", "TRAIN_GAP_REMASK_WARMUP_TEMPERATURE", "0.7"),
+    ("gap_remask_ranking_loss_weight", "TRAIN_GAP_REMASK_RANKING_LOSS_WEIGHT", "1.0"),
+    ("gap_remask_ranking_margin", "TRAIN_GAP_REMASK_RANKING_MARGIN", "0.0"),
+    ("gap_remask_action_loss_weight", "TRAIN_GAP_REMASK_ACTION_LOSS_WEIGHT", "8.0"),
+    ("gap_remask_action_margin", "TRAIN_GAP_REMASK_ACTION_MARGIN", "0.0"),
 ):
     updated = set_key(updated, _config_key, os.environ.get(_env_key, _default))
 for _config_key, _env_key, _default in (

@@ -204,7 +204,12 @@ finalize_eval_run_bundle() {
 export PATH="${EVAL_ENV_PREFIX}/bin:${PATH}"
 export PYTHONNOUSERSITE=1
 cd /work/leotsia0416/projects/SDAR/evaluation/opencompass
-export PYTHONPATH="$(pwd):${PYTHONPATH:-}"
+export SDAR_LMDEPLOY_SOURCE="${SDAR_LMDEPLOY_SOURCE:-${REPO_ROOT}/lmdeploy}"
+if [[ -d "${SDAR_LMDEPLOY_SOURCE}/lmdeploy" ]]; then
+  export PYTHONPATH="${SDAR_LMDEPLOY_SOURCE}:$(pwd):${PYTHONPATH:-}"
+else
+  export PYTHONPATH="$(pwd):${PYTHONPATH:-}"
+fi
 
 export SDAR_MODEL_PATH="${SDAR_MODEL_PATH:-/work/leotsia0416/projects/SDAR/Models/SDAR-1.7B-Chat-}"
 validate_hf_model_dir "${SDAR_MODEL_PATH}"
