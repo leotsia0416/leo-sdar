@@ -534,11 +534,15 @@ RECORD_REMASK_EVENTS="$(normalize_bool "${SDAR_RECORD_REMASK_EVENTS:-false}")"
 LAUNCH_TS="$(date +%s)"
 DEFAULT_FORWARD_COUNT_PATH="${SDAR_WORK_DIR_ABS}/forward_counts_${LAUNCH_TS}.jsonl"
 DEFAULT_FORWARD_COUNT_SUMMARY_PATH="${SDAR_WORK_DIR_ABS}/forward_count_summary_${LAUNCH_TS}.txt"
+DEFAULT_DECODE_EFFICIENCY_PATH="${SDAR_WORK_DIR_ABS}/decode_efficiency_${LAUNCH_TS}.jsonl"
+DEFAULT_DECODE_EFFICIENCY_SUMMARY_PATH="${SDAR_WORK_DIR_ABS}/decode_efficiency_summary_${LAUNCH_TS}.txt"
 DEFAULT_REMASK_TRACE_PATH="${SDAR_WORK_DIR_ABS}/remask_trace_${LAUNCH_TS}.jsonl"
 DEFAULT_REMASK_EVENT_TRACE_PATH="${SDAR_WORK_DIR_ABS}/remask_event_trace_${LAUNCH_TS}.jsonl"
 DEFAULT_REMASK_SUMMARY_PATH="${SDAR_WORK_DIR_ABS}/remask_summary_${LAUNCH_TS}.txt"
 CUSTOM_FORWARD_COUNT_PATH="false"
 CUSTOM_FORWARD_COUNT_SUMMARY_PATH="false"
+CUSTOM_DECODE_EFFICIENCY_PATH="false"
+CUSTOM_DECODE_EFFICIENCY_SUMMARY_PATH="false"
 CUSTOM_REMASK_TRACE_PATH="false"
 CUSTOM_REMASK_EVENT_TRACE_PATH="false"
 CUSTOM_REMASK_SUMMARY_PATH="false"
@@ -547,6 +551,12 @@ if [[ -n "${SDAR_FORWARD_COUNT_PATH:-}" ]]; then
 fi
 if [[ -n "${SDAR_FORWARD_COUNT_SUMMARY_PATH:-}" ]]; then
   CUSTOM_FORWARD_COUNT_SUMMARY_PATH="true"
+fi
+if [[ -n "${SDAR_DECODE_EFFICIENCY_PATH:-}" ]]; then
+  CUSTOM_DECODE_EFFICIENCY_PATH="true"
+fi
+if [[ -n "${SDAR_DECODE_EFFICIENCY_SUMMARY_PATH:-}" ]]; then
+  CUSTOM_DECODE_EFFICIENCY_SUMMARY_PATH="true"
 fi
 if [[ -n "${SDAR_REMASK_TRACE_PATH:-}" ]]; then
   CUSTOM_REMASK_TRACE_PATH="true"
@@ -559,7 +569,10 @@ if [[ -n "${SDAR_REMASK_SUMMARY_PATH:-}" ]]; then
 fi
 export SDAR_FORWARD_COUNT_PATH="${SDAR_FORWARD_COUNT_PATH:-${DEFAULT_FORWARD_COUNT_PATH}}"
 SDAR_FORWARD_COUNT_SUMMARY_PATH="${SDAR_FORWARD_COUNT_SUMMARY_PATH:-${DEFAULT_FORWARD_COUNT_SUMMARY_PATH}}"
+export SDAR_DECODE_EFFICIENCY_PATH="${SDAR_DECODE_EFFICIENCY_PATH:-${DEFAULT_DECODE_EFFICIENCY_PATH}}"
+SDAR_DECODE_EFFICIENCY_SUMMARY_PATH="${SDAR_DECODE_EFFICIENCY_SUMMARY_PATH:-${DEFAULT_DECODE_EFFICIENCY_SUMMARY_PATH}}"
 rm -f "${SDAR_FORWARD_COUNT_PATH}" "${SDAR_FORWARD_COUNT_SUMMARY_PATH}"
+rm -f "${SDAR_DECODE_EFFICIENCY_PATH}" "${SDAR_DECODE_EFFICIENCY_SUMMARY_PATH}"
 if [[ "${RECORD_REMASK}" == "true" ]]; then
   export SDAR_REMASK_TRACE_PATH="${SDAR_REMASK_TRACE_PATH:-${DEFAULT_REMASK_TRACE_PATH}}"
   SDAR_REMASK_SUMMARY_PATH="${SDAR_REMASK_SUMMARY_PATH:-${DEFAULT_REMASK_SUMMARY_PATH}}"
@@ -897,6 +910,7 @@ if [[ "${RECORD_REMASK_EVENTS}" == "true" ]]; then
   echo "Recording remask event trace to ${SDAR_REMASK_EVENT_TRACE_PATH}" >&2
 fi
 echo "Recording forward counts to ${SDAR_FORWARD_COUNT_PATH}" >&2
+echo "Recording decode efficiency trace to ${SDAR_DECODE_EFFICIENCY_PATH}" >&2
 
 "${EVAL_ENV_PREFIX}/bin/python" run.py "${SDAR_EVAL_CONFIG}" &
 RUN_PID=$!
@@ -946,4 +960,32 @@ if [[ -f "${SDAR_FORWARD_COUNT_PATH}" ]]; then
   rm -f /tmp/sdar_forward_count_summary_path.txt
   echo "Forward count summary written to ${FORWARD_COUNT_SUMMARY_WRITTEN_PATH}" >&2
   sed -n '1,40p' "${FORWARD_COUNT_SUMMARY_WRITTEN_PATH}" >&2
+fi
+if [[ -f "${SDAR_DECODE_EFFICIENCY_PATH}" ]]; then
+  if [[ -n "${EXP_DIR}" && "${CUSTOM_DECODE_EFFICIENCY_PATH}" != "true" ]]; then
+    cp "${SDAR_DECODE_EFFICIENCY_PATH}" "${EXP_DIR}/summary/decode_efficiency.jsonl"
+  fi
+  if [[ -n "${EXP_DIR}" && "${CUSTOM_DECODE_EFFICIENCY_SUMMARY_PATH}" != "true" ]]; then
+    SDAR_DECODE_EFFICIENCY_SUMMARY_PATH="${EXP_DIR}/summary/decode_efficiency_summary.txt"
+  fi
+  REMASK_TRACE_FOR_EFFICIENCY=""
+  if [[ -n "${EXP_DIR}" && -f "${EXP_DIR}/summary/remask_trace.jsonl" ]]; then
+    REMASK_TRACE_FOR_EFFICIENCY="${EXP_DIR}/summary/remask_trace.jsonl"
+  elif [[ -f "${SDAR_REMASK_TRACE_PATH:-}" ]]; then
+    REMASK_TRACE_FOR_EFFICIENCY="${SDAR_REMASK_TRACE_PATH}"
+  fi
+  if [[ -n "${REMASK_TRACE_FOR_EFFICIENCY}" ]]; then
+    "${EVAL_ENV_PREFIX}/bin/python" "${REPO_ROOT}/script/helpers/summarize_decode_efficiency.py" \
+      "${SDAR_DECODE_EFFICIENCY_PATH}" \
+      --remask-trace "${REMASK_TRACE_FOR_EFFICIENCY}" \
+      --output "${SDAR_DECODE_EFFICIENCY_SUMMARY_PATH}" >/tmp/sdar_decode_efficiency_summary.txt
+  else
+    "${EVAL_ENV_PREFIX}/bin/python" "${REPO_ROOT}/script/helpers/summarize_decode_efficiency.py" \
+      "${SDAR_DECODE_EFFICIENCY_PATH}" \
+      --output "${SDAR_DECODE_EFFICIENCY_SUMMARY_PATH}" >/tmp/sdar_decode_efficiency_summary.txt
+  fi
+  DECODE_EFFICIENCY_SUMMARY_WRITTEN_PATH="$(cat /tmp/sdar_decode_efficiency_summary.txt)"
+  rm -f /tmp/sdar_decode_efficiency_summary.txt
+  echo "Decode efficiency summary written to ${DECODE_EFFICIENCY_SUMMARY_WRITTEN_PATH}" >&2
+  sed -n '1,80p' "${DECODE_EFFICIENCY_SUMMARY_WRITTEN_PATH}" >&2
 fi

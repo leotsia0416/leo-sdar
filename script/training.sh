@@ -40,7 +40,6 @@ CONFIG_FILE="${SCRIPT_DIR}/config/training.yaml"
 TMP_CONFIG_FILE="$(mktemp --suffix=.yaml)"
 trap 'rm -f "${TMP_CONFIG_FILE}"' EXIT
 job_id="${SLURM_JOB_ID:-local}"
-SAVE_STEPS="${SAVE_STEPS:-50}"
 
 yaml_get() {
     local key="$1"
@@ -59,6 +58,13 @@ yaml_get_optional() {
             ;;
     esac
 }
+
+SAVE_STEPS="${SAVE_STEPS:-$(yaml_get_optional save_steps)}"
+SAVE_STEPS="${SAVE_STEPS:-50}"
+TRAIN_SAVE_STRATEGY="${TRAIN_SAVE_STRATEGY:-$(yaml_get_optional save_strategy)}"
+TRAIN_SAVE_STRATEGY="${TRAIN_SAVE_STRATEGY:-steps}"
+TRAIN_LOGGING_STRATEGY="${TRAIN_LOGGING_STRATEGY:-$(yaml_get_optional logging_strategy)}"
+TRAIN_LOGGING_STRATEGY="${TRAIN_LOGGING_STRATEGY:-steps}"
 
 normalize_bool() {
     local value="${1:-}"
@@ -116,6 +122,24 @@ FORMAT_ALIGN_OUTPUT_PATH="${FORMAT_ALIGN_OUTPUT_PATH:-${REPO_ROOT}/training/llam
 FORMAT_ALIGN_REBUILD="$(normalize_bool "${FORMAT_ALIGN_REBUILD:-false}")"
 FORMAT_ALIGN_MAX_REASONING_LINES="${FORMAT_ALIGN_MAX_REASONING_LINES:-6}"
 FORMAT_ALIGN_MAX_SAMPLES="${FORMAT_ALIGN_MAX_SAMPLES:-}"
+CODE_PROMPT_ALIGN_DATASET_NAME="${CODE_PROMPT_ALIGN_DATASET_NAME:-code_task_prompt_align_local}"
+CODE_PROMPT_ALIGN_OUTPUT_PATH="${CODE_PROMPT_ALIGN_OUTPUT_PATH:-${REPO_ROOT}/training/llama_factory_sdar/data/${CODE_PROMPT_ALIGN_DATASET_NAME}.json}"
+CODE_PROMPT_ALIGN_REBUILD="$(normalize_bool "${CODE_PROMPT_ALIGN_REBUILD:-false}")"
+CODE_PROMPT_ALIGN_INCLUDE_HUMANEVAL="$(normalize_bool "${CODE_PROMPT_ALIGN_INCLUDE_HUMANEVAL:-true}")"
+CODE_PROMPT_ALIGN_INCLUDE_MBPP="$(normalize_bool "${CODE_PROMPT_ALIGN_INCLUDE_MBPP:-true}")"
+CODE_PROMPT_ALIGN_HUMANEVAL_DATASET="${CODE_PROMPT_ALIGN_HUMANEVAL_DATASET:-openai/openai_humaneval}"
+CODE_PROMPT_ALIGN_HUMANEVAL_SPLIT="${CODE_PROMPT_ALIGN_HUMANEVAL_SPLIT:-test}"
+CODE_PROMPT_ALIGN_MBPP_DATASET="${CODE_PROMPT_ALIGN_MBPP_DATASET:-google-research-datasets/mbpp}"
+CODE_PROMPT_ALIGN_MBPP_CONFIG="${CODE_PROMPT_ALIGN_MBPP_CONFIG:-sanitized}"
+CODE_PROMPT_ALIGN_MBPP_SPLIT="${CODE_PROMPT_ALIGN_MBPP_SPLIT:-train}"
+CODE_PROMPT_ALIGN_MAX_HUMANEVAL_SAMPLES="${CODE_PROMPT_ALIGN_MAX_HUMANEVAL_SAMPLES:-}"
+CODE_PROMPT_ALIGN_MAX_MBPP_SAMPLES="${CODE_PROMPT_ALIGN_MAX_MBPP_SAMPLES:-}"
+CODEEXERCISE_PY27K_DATASET_NAME="${CODEEXERCISE_PY27K_DATASET_NAME:-codeexercise_python27k_local}"
+CODEEXERCISE_PY27K_OUTPUT_PATH="${CODEEXERCISE_PY27K_OUTPUT_PATH:-${REPO_ROOT}/training/llama_factory_sdar/data/${CODEEXERCISE_PY27K_DATASET_NAME}.json}"
+CODEEXERCISE_PY27K_REBUILD="$(normalize_bool "${CODEEXERCISE_PY27K_REBUILD:-false}")"
+CODEEXERCISE_PY27K_REPO_ID="${CODEEXERCISE_PY27K_REPO_ID:-codefuse-ai/CodeExercise-Python-27k}"
+CODEEXERCISE_PY27K_FILENAME="${CODEEXERCISE_PY27K_FILENAME:-CodeExercise-Python-27k.json}"
+CODEEXERCISE_PY27K_MAX_SAMPLES="${CODEEXERCISE_PY27K_MAX_SAMPLES:-}"
 TRAIN_CHECKPOINT_PATH="${TRAIN_CHECKPOINT_PATH:-}"
 TRAIN_MODEL_PATH="${TRAIN_MODEL_PATH:-$(yaml_get model_name_or_path)}"
 TRAIN_MODEL_PATH="${TRAIN_MODEL_PATH:-${BASE_MODEL_PATH}}"
@@ -132,7 +156,9 @@ TRAIN_MIX_STRATEGY="${TRAIN_MIX_STRATEGY:-$(yaml_get mix_strategy)}"
 TRAIN_MIX_STRATEGY="${TRAIN_MIX_STRATEGY:-concat}"
 DEFAULT_TRAIN_MIX_STRATEGY="${TRAIN_MIX_STRATEGY}"
 TRAIN_INTERLEAVE_PROBS="${TRAIN_INTERLEAVE_PROBS:-$(yaml_get_optional interleave_probs)}"
-TRAIN_TOKENIZED_PATH="${TRAIN_TOKENIZED_PATH:-$(yaml_get_optional tokenized_path)}"
+CONFIG_TRAIN_TOKENIZED_PATH="$(yaml_get_optional tokenized_path)"
+TRAIN_TOKENIZED_PATH="${TRAIN_TOKENIZED_PATH:-${CONFIG_TRAIN_TOKENIZED_PATH}}"
+DEFAULT_TRAIN_TOKENIZED_PATH="${TRAIN_TOKENIZED_PATH}"
 TRAIN_NEAT_PACKING="${TRAIN_NEAT_PACKING:-$(yaml_get neat_packing)}"
 TRAIN_GAP_TRAINING_MODE="${TRAIN_GAP_TRAINING_MODE:-$(yaml_get gap_training_mode)}"
 TRAIN_GAP_ROLLOUT_STEPS="${TRAIN_GAP_ROLLOUT_STEPS:-$(yaml_get gap_rollout_steps)}"
@@ -233,6 +259,87 @@ elif [[ "${TRAIN_PROFILE}" == "orca_math_remask_from_base" || "${TRAIN_PROFILE}"
     TRAIN_ROLLOUT_SCOPE="all"
     TRAIN_GAP_GLOBAL_LOSS_WEIGHT="${TRAIN_GAP_GLOBAL_LOSS_WEIGHT:-0.0}"
     TRAIN_GAP_REMASK_LOSS_WEIGHT="${TRAIN_GAP_REMASK_LOSS_WEIGHT:-1.0}"
+elif [[ "${TRAIN_PROFILE}" == "code_sft" ]]; then
+    if [[ "${TRAIN_DATASET}" == "${DEFAULT_TRAIN_DATASET}" ]]; then
+        TRAIN_DATASET="${CODE_PROMPT_ALIGN_DATASET_NAME}"
+    fi
+    if [[ "${TRAIN_TOKENIZED_PATH}" == "${DEFAULT_TRAIN_TOKENIZED_PATH}" ]]; then
+        TRAIN_TOKENIZED_PATH=""
+    fi
+    TRAIN_MIX_STRATEGY="${DEFAULT_TRAIN_MIX_STRATEGY}"
+    TRAIN_INTERLEAVE_PROBS=""
+    TRAIN_GAP_TRAINING_MODE="remask"
+    TRAIN_ROLLOUT_SCOPE="all"
+    TRAIN_LEARNING_RATE="${TRAIN_LEARNING_RATE:-2e-6}"
+    TRAIN_NUM_TRAIN_EPOCHS="${TRAIN_NUM_TRAIN_EPOCHS:-2.0}"
+    TRAIN_CUTOFF_LEN="${TRAIN_CUTOFF_LEN:-1536}"
+    TRAIN_RUN_NAME_BASE="${TRAIN_RUN_NAME_BASE:-sdar_1p7b_code_prompt_align_gap}"
+elif [[ "${TRAIN_PROFILE}" == "code_sft_mix" ]]; then
+    if [[ "${TRAIN_DATASET}" == "${DEFAULT_TRAIN_DATASET}" ]]; then
+        TRAIN_DATASET="codealpaca,${CODE_PROMPT_ALIGN_DATASET_NAME}"
+    fi
+    if [[ "${TRAIN_TOKENIZED_PATH}" == "${DEFAULT_TRAIN_TOKENIZED_PATH}" ]]; then
+        TRAIN_TOKENIZED_PATH=""
+    fi
+    if [[ "${TRAIN_MIX_STRATEGY}" == "${DEFAULT_TRAIN_MIX_STRATEGY}" ]]; then
+        TRAIN_MIX_STRATEGY="interleave_under"
+    fi
+    TRAIN_INTERLEAVE_PROBS="${TRAIN_INTERLEAVE_PROBS:-0.85,0.15}"
+    TRAIN_GAP_TRAINING_MODE="remask"
+    TRAIN_ROLLOUT_SCOPE="all"
+    TRAIN_LEARNING_RATE="${TRAIN_LEARNING_RATE:-2e-6}"
+    TRAIN_NUM_TRAIN_EPOCHS="${TRAIN_NUM_TRAIN_EPOCHS:-2.0}"
+    TRAIN_CUTOFF_LEN="${TRAIN_CUTOFF_LEN:-1536}"
+    TRAIN_RUN_NAME_BASE="${TRAIN_RUN_NAME_BASE:-sdar_1p7b_code_sft_mix_gap}"
+elif [[ "${TRAIN_PROFILE}" == "codeexercise_py27k" ]]; then
+    if [[ "${TRAIN_DATASET}" == "${DEFAULT_TRAIN_DATASET}" ]]; then
+        TRAIN_DATASET="${CODEEXERCISE_PY27K_DATASET_NAME}"
+    fi
+    if [[ "${TRAIN_TOKENIZED_PATH}" == "${DEFAULT_TRAIN_TOKENIZED_PATH}" ]]; then
+        TRAIN_TOKENIZED_PATH=""
+    fi
+    TRAIN_MIX_STRATEGY="${DEFAULT_TRAIN_MIX_STRATEGY}"
+    TRAIN_INTERLEAVE_PROBS=""
+    TRAIN_GAP_TRAINING_MODE="remask"
+    TRAIN_ROLLOUT_SCOPE="all"
+    TRAIN_LEARNING_RATE="${TRAIN_LEARNING_RATE:-2e-6}"
+    TRAIN_NUM_TRAIN_EPOCHS="${TRAIN_NUM_TRAIN_EPOCHS:-2.0}"
+    TRAIN_CUTOFF_LEN="${TRAIN_CUTOFF_LEN:-1536}"
+    TRAIN_RUN_NAME_BASE="${TRAIN_RUN_NAME_BASE:-sdar_1p7b_codeexercise_py27k_gap}"
+elif [[ "${TRAIN_PROFILE}" == "codeexercise_py27k_stable" ]]; then
+    if [[ "${TRAIN_DATASET}" == "${DEFAULT_TRAIN_DATASET}" ]]; then
+        TRAIN_DATASET="${CODEEXERCISE_PY27K_DATASET_NAME}"
+    fi
+    if [[ "${TRAIN_TOKENIZED_PATH}" == "${DEFAULT_TRAIN_TOKENIZED_PATH}" ]]; then
+        TRAIN_TOKENIZED_PATH=""
+    fi
+    TRAIN_MIX_STRATEGY="${DEFAULT_TRAIN_MIX_STRATEGY}"
+    TRAIN_INTERLEAVE_PROBS=""
+    TRAIN_GAP_TRAINING_MODE="remask"
+    TRAIN_ROLLOUT_SCOPE="all"
+    TRAIN_LEARNING_RATE="${TRAIN_LEARNING_RATE:-2e-6}"
+    TRAIN_NUM_TRAIN_EPOCHS="${TRAIN_NUM_TRAIN_EPOCHS:-2.0}"
+    TRAIN_CUTOFF_LEN="${TRAIN_CUTOFF_LEN:-1280}"
+    TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE="6"
+
+    # Code tasks benefit more from stable completion behavior than aggressive
+    # multi-branch repair. Keep GAP active, but make GRPO lighter and less noisy.
+    TRAIN_GAP_GRPO_NUM_SAMPLES="4"
+    TRAIN_GAP_GRPO_LOSS_WEIGHT="0.10"
+    TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT="0.10"
+    TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT="1.0"
+    TRAIN_GAP_GRPO_ENTROPY_COEF="0.01"
+    TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE="0.2"
+    TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE="0.2"
+    TRAIN_GAP_GRPO_ROLLOUT_TOP_P="0.9"
+    TRAIN_GAP_GRPO_ROLLOUT_TOP_K="0"
+    TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS="2"
+    TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS="4"
+    TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS="false"
+    TRAIN_GAP_DIFFUSION_LOSS_WEIGHT="0.4"
+    TRAIN_GAP_REMASK_LOSS_WEIGHT="0.10"
+
+    TRAIN_RUN_NAME_BASE="${TRAIN_RUN_NAME_BASE:-sdar_1p7b_codeexercise_py27k_stable_gap}"
 fi
 
 if [[ -n "${TRAIN_MAX_STEPS:-}" ]]; then
@@ -380,6 +487,60 @@ prepare_format_align_dataset() {
     "${cmd[@]}"
 }
 
+prepare_code_prompt_align_dataset() {
+    local prepare_script="${SCRIPT_DIR}/helpers/prepare_code_task_prompt_align.py"
+    if [[ ! -f "${prepare_script}" ]]; then
+        echo "Cannot find code prompt-align dataset script: ${prepare_script}" >&2
+        exit 1
+    fi
+
+    local cmd=(
+        "${TRAIN_ENV_PREFIX}/bin/python" "${prepare_script}"
+        --output "${CODE_PROMPT_ALIGN_OUTPUT_PATH}"
+        --humaneval-dataset "${CODE_PROMPT_ALIGN_HUMANEVAL_DATASET}"
+        --humaneval-split "${CODE_PROMPT_ALIGN_HUMANEVAL_SPLIT}"
+        --mbpp-dataset "${CODE_PROMPT_ALIGN_MBPP_DATASET}"
+        --mbpp-config "${CODE_PROMPT_ALIGN_MBPP_CONFIG}"
+        --mbpp-split "${CODE_PROMPT_ALIGN_MBPP_SPLIT}"
+    )
+    if [[ "${CODE_PROMPT_ALIGN_INCLUDE_HUMANEVAL}" == "true" ]]; then
+        cmd+=(--include-humaneval)
+    fi
+    if [[ "${CODE_PROMPT_ALIGN_INCLUDE_MBPP}" == "true" ]]; then
+        cmd+=(--include-mbpp)
+    fi
+    if [[ -n "${CODE_PROMPT_ALIGN_MAX_HUMANEVAL_SAMPLES}" ]]; then
+        cmd+=(--max-humaneval-samples "${CODE_PROMPT_ALIGN_MAX_HUMANEVAL_SAMPLES}")
+    fi
+    if [[ -n "${CODE_PROMPT_ALIGN_MAX_MBPP_SAMPLES}" ]]; then
+        cmd+=(--max-mbpp-samples "${CODE_PROMPT_ALIGN_MAX_MBPP_SAMPLES}")
+    fi
+
+    echo "Preparing code prompt-align dataset: ${CODE_PROMPT_ALIGN_OUTPUT_PATH}" >&2
+    "${cmd[@]}"
+}
+
+prepare_codeexercise_py27k_dataset() {
+    local prepare_script="${SCRIPT_DIR}/helpers/prepare_codeexercise_python27k.py"
+    if [[ ! -f "${prepare_script}" ]]; then
+        echo "Cannot find CodeExercise-Python-27k dataset script: ${prepare_script}" >&2
+        exit 1
+    fi
+
+    local cmd=(
+        "${TRAIN_ENV_PREFIX}/bin/python" "${prepare_script}"
+        --output "${CODEEXERCISE_PY27K_OUTPUT_PATH}"
+        --repo-id "${CODEEXERCISE_PY27K_REPO_ID}"
+        --filename "${CODEEXERCISE_PY27K_FILENAME}"
+    )
+    if [[ -n "${CODEEXERCISE_PY27K_MAX_SAMPLES}" ]]; then
+        cmd+=(--max-samples "${CODEEXERCISE_PY27K_MAX_SAMPLES}")
+    fi
+
+    echo "Preparing CodeExercise-Python-27k dataset: ${CODEEXERCISE_PY27K_OUTPUT_PATH}" >&2
+    "${cmd[@]}"
+}
+
 USE_HARD_MATH_DATASET="false"
 IFS=',' read -ra TRAIN_DATASET_ITEMS <<< "${TRAIN_DATASET}"
 for TRAIN_DATASET_ITEM in "${TRAIN_DATASET_ITEMS[@]}"; do
@@ -416,67 +577,130 @@ if [[ "${USE_FORMAT_ALIGN_DATASET}" == "true" ]]; then
     fi
 fi
 
-sed '/^launcher_[^:]*:/d' "${CONFIG_FILE}" | sed "s/%j/${job_id}/g" > "${TMP_CONFIG_FILE}"
-python - "${TMP_CONFIG_FILE}" "${SAVE_STEPS}" "${TRAIN_HEAD_ONLY}" "${HEAD_ONLY_TRAINABLE_MODULES}" "${TRAIN_DATASET}" "${TRAIN_TOKENIZED_PATH}" "${TRAIN_RUN_NAME_BASE}" "${TRAIN_MIX_STRATEGY}" "${TRAIN_INTERLEAVE_PROBS}" "${TRAIN_GAP_TRAINING_MODE}" "${TRAIN_GAP_ROLLOUT_STEPS}" "${TRAIN_GAP_ROLLOUT_STRATEGY}" "${TRAIN_GAP_ROLLOUT_CONFIDENCE_THRESHOLD}" "${TRAIN_ROLLOUT_SCOPE}" "${TRAIN_GAP_REVEAL_RATIO}" "${TRAIN_GAP_MIN_REVEAL_TOKENS}" "${TRAIN_GAP_REMASK_THRESHOLD}" "${TRAIN_GAP_REMASK_LOSS_WEIGHT}" "${TRAIN_GAP_GLOBAL_LOSS_WEIGHT}" "${TRAIN_GAP_REMASK_DEFAULT_P_MASK}" "${TRAIN_GAP_GRPO_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_NUM_SAMPLES}" "${TRAIN_GAP_GRPO_NUM_PARENTS}" "${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS}" "${TRAIN_GAP_GRPO_CLIP_EPS}" "${TRAIN_GAP_GRPO_ENTROPY_COEF}" "${TRAIN_GAP_GRPO_REMASK_PENALTY}" "${TRAIN_GAP_GRPO_ADVANTAGE_EPS}" "${TRAIN_GAP_GRPO_SAMPLE_PROB_EPS}" "${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_FORMAT_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" "${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" "${TRAIN_GRADIENT_CHECKPOINTING}" "${TRAIN_USE_REENTRANT_GC}" "${TRAIN_GRADIENT_CHECKPOINTING_KWARGS}" "${TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE}" "${TRAIN_GRADIENT_ACCUMULATION_STEPS}" "${TRAIN_MODEL_PATH}" "${TRAIN_RESUME_FROM_CHECKPOINT}" "${TRAIN_LEARNING_RATE}" "${TRAIN_NUM_TRAIN_EPOCHS}" "${TRAIN_CUTOFF_LEN}" "${TRAIN_OVERWRITE_CACHE}" "${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_MIXED_TERMINAL_FILTER}" "${TRAIN_GAP_GRPO_CORRECT_THRESHOLD}" "${TRAIN_GAP_GRPO_MIN_CORRECT_COUNT}" "${TRAIN_GAP_GRPO_MAX_CORRECT_COUNT}" <<'PY'
+USE_CODE_PROMPT_ALIGN_DATASET="false"
+IFS=',' read -ra TRAIN_DATASET_ITEMS <<< "${TRAIN_DATASET}"
+for TRAIN_DATASET_ITEM in "${TRAIN_DATASET_ITEMS[@]}"; do
+    TRAIN_DATASET_ITEM="${TRAIN_DATASET_ITEM//[[:space:]]/}"
+    if [[ "${TRAIN_DATASET_ITEM}" == "${CODE_PROMPT_ALIGN_DATASET_NAME}" ]]; then
+        USE_CODE_PROMPT_ALIGN_DATASET="true"
+        break
+    fi
+done
+
+if [[ "${USE_CODE_PROMPT_ALIGN_DATASET}" == "true" ]]; then
+    if [[ "${CODE_PROMPT_ALIGN_REBUILD}" == "true" || ! -f "${CODE_PROMPT_ALIGN_OUTPUT_PATH}" ]]; then
+        prepare_code_prompt_align_dataset
+    else
+        echo "Using existing code prompt-align dataset: ${CODE_PROMPT_ALIGN_OUTPUT_PATH}" >&2
+    fi
+fi
+
+USE_CODEEXERCISE_PY27K_DATASET="false"
+IFS=',' read -ra TRAIN_DATASET_ITEMS <<< "${TRAIN_DATASET}"
+for TRAIN_DATASET_ITEM in "${TRAIN_DATASET_ITEMS[@]}"; do
+    TRAIN_DATASET_ITEM="${TRAIN_DATASET_ITEM//[[:space:]]/}"
+    if [[ "${TRAIN_DATASET_ITEM}" == "${CODEEXERCISE_PY27K_DATASET_NAME}" ]]; then
+        USE_CODEEXERCISE_PY27K_DATASET="true"
+        break
+    fi
+done
+
+if [[ "${USE_CODEEXERCISE_PY27K_DATASET}" == "true" ]]; then
+    if [[ "${CODEEXERCISE_PY27K_REBUILD}" == "true" || ! -f "${CODEEXERCISE_PY27K_OUTPUT_PATH}" ]]; then
+        prepare_codeexercise_py27k_dataset
+    else
+        echo "Using existing CodeExercise-Python-27k dataset: ${CODEEXERCISE_PY27K_OUTPUT_PATH}" >&2
+    fi
+fi
+
+sed \
+    -e '/^launcher_[^:]*:/d' \
+    -e '/^run_root:/d' \
+    -e '/^gap_grpo_action_granularity:/d' \
+    -e '/^gap_grpo_fixed_visible_blocks:/d' \
+    -e '/^gap_grpo_counterfactual_reward_mode:/d' \
+    -e '/^gap_grpo_counterfactual_correctness_weight:/d' \
+    -e '/^gap_grpo_counterfactual_span_cost_weight:/d' \
+    -e '/^gap_grpo_counterfactual_edit_cost_weight:/d' \
+    -e '/^gap_grpo_counterfactual_math_bonus:/d' \
+    -e '/^gap_grpo_counterfactual_normalize_by_span:/d' \
+    -e '/^gap_remask_warmup_corruption_mode:/d' \
+    -e '/^gap_remask_warmup_mask_prob:/d' \
+    -e '/^gap_remask_warmup_replace_ratio:/d' \
+    -e '/^gap_remask_warmup_top_k:/d' \
+    -e '/^gap_remask_warmup_top_p:/d' \
+    -e '/^gap_remask_warmup_temperature:/d' \
+    -e '/^gap_remask_window_blocks:/d' \
+    -e '/^gap_rollback_max_blocks:/d' \
+    -e '/^gap_rollback_age_threshold_slope:/d' \
+    -e '/^gap_rollback_token_cost:/d' \
+    -e '/^gap_rollback_depth_cost:/d' \
+    -e '/^gap_rollback_churn_cost:/d' \
+    -e '/^remask_trace_credit_mode:/d' \
+    -e '/^remask_trace_gamma:/d' \
+    "${CONFIG_FILE}" | sed "s/%j/${job_id}/g" > "${TMP_CONFIG_FILE}"
+python - "${TMP_CONFIG_FILE}" "${SAVE_STEPS}" "${TRAIN_SAVE_STRATEGY}" "${TRAIN_LOGGING_STRATEGY}" "${TRAIN_HEAD_ONLY}" "${HEAD_ONLY_TRAINABLE_MODULES}" "${TRAIN_DATASET}" "${TRAIN_TOKENIZED_PATH}" "${TRAIN_RUN_NAME_BASE}" "${TRAIN_MIX_STRATEGY}" "${TRAIN_INTERLEAVE_PROBS}" "${TRAIN_GAP_TRAINING_MODE}" "${TRAIN_GAP_ROLLOUT_STEPS}" "${TRAIN_GAP_ROLLOUT_STRATEGY}" "${TRAIN_GAP_ROLLOUT_CONFIDENCE_THRESHOLD}" "${TRAIN_ROLLOUT_SCOPE}" "${TRAIN_GAP_REVEAL_RATIO}" "${TRAIN_GAP_MIN_REVEAL_TOKENS}" "${TRAIN_GAP_REMASK_THRESHOLD}" "${TRAIN_GAP_REMASK_LOSS_WEIGHT}" "${TRAIN_GAP_GLOBAL_LOSS_WEIGHT}" "${TRAIN_GAP_REMASK_DEFAULT_P_MASK}" "${TRAIN_GAP_GRPO_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_NUM_SAMPLES}" "${TRAIN_GAP_GRPO_NUM_PARENTS}" "${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS}" "${TRAIN_GAP_GRPO_CLIP_EPS}" "${TRAIN_GAP_GRPO_ENTROPY_COEF}" "${TRAIN_GAP_GRPO_REMASK_PENALTY}" "${TRAIN_GAP_GRPO_ADVANTAGE_EPS}" "${TRAIN_GAP_GRPO_SAMPLE_PROB_EPS}" "${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_FORMAT_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" "${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" "${TRAIN_GRADIENT_CHECKPOINTING}" "${TRAIN_USE_REENTRANT_GC}" "${TRAIN_GRADIENT_CHECKPOINTING_KWARGS}" "${TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE}" "${TRAIN_GRADIENT_ACCUMULATION_STEPS}" "${TRAIN_MODEL_PATH}" "${TRAIN_RESUME_FROM_CHECKPOINT}" "${TRAIN_LEARNING_RATE}" "${TRAIN_NUM_TRAIN_EPOCHS}" "${TRAIN_CUTOFF_LEN}" "${TRAIN_OVERWRITE_CACHE}" "${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_MIXED_TERMINAL_FILTER}" "${TRAIN_GAP_GRPO_CORRECT_THRESHOLD}" "${TRAIN_GAP_GRPO_MIN_CORRECT_COUNT}" "${TRAIN_GAP_GRPO_MAX_CORRECT_COUNT}" <<'PY'
 import pathlib
 import re
 import sys
 
 config_path = pathlib.Path(sys.argv[1])
 save_steps = sys.argv[2]
-train_head_only = sys.argv[3] == "true"
-head_only_trainable_modules = sys.argv[4]
-train_dataset = sys.argv[5]
-train_tokenized_path = sys.argv[6]
-train_run_name_base = sys.argv[7]
-train_mix_strategy = sys.argv[8]
-train_interleave_probs = sys.argv[9]
-train_gap_training_mode = sys.argv[10]
-train_gap_rollout_steps = sys.argv[11]
-train_gap_rollout_strategy = sys.argv[12]
-train_gap_rollout_conf_threshold = sys.argv[13]
-train_rollout_scope = sys.argv[14]
-train_gap_reveal_ratio = sys.argv[15]
-train_gap_min_reveal_tokens = sys.argv[16]
-train_gap_remask_threshold = sys.argv[17]
-train_gap_remask_loss_weight = sys.argv[18]
-train_gap_global_loss_weight = sys.argv[19]
-train_gap_remask_default_p_mask = sys.argv[20]
-train_gap_grpo_loss_weight = sys.argv[21]
-train_gap_grpo_num_samples = sys.argv[22]
-train_gap_grpo_num_parents = sys.argv[23]
-train_gap_grpo_min_visible_blocks = sys.argv[24]
-train_gap_grpo_candidate_window_blocks = sys.argv[25]
-train_gap_grpo_diverse_rollbacks = sys.argv[26]
-train_gap_grpo_clip_eps = sys.argv[27]
-train_gap_grpo_entropy_coef = sys.argv[28]
-train_gap_grpo_remask_penalty = sys.argv[29]
-train_gap_grpo_advantage_eps = sys.argv[30]
-train_gap_grpo_sample_prob_eps = sys.argv[31]
-train_gap_grpo_dense_reward_weight = sys.argv[32]
-train_gap_grpo_terminal_reward_weight = sys.argv[33]
-train_gap_grpo_format_reward_weight = sys.argv[34]
-train_gap_grpo_rollout_temperature = sys.argv[35]
-train_gap_grpo_initial_rollout_temperature = sys.argv[36]
-train_gap_grpo_rollout_top_k = sys.argv[37]
-train_gap_grpo_rollout_top_p = sys.argv[38]
-train_disable_gradient_checkpointing = sys.argv[39]
-train_gradient_checkpointing = sys.argv[40]
-train_use_reentrant_gc = sys.argv[41]
-train_gradient_checkpointing_kwargs = sys.argv[42]
-train_per_device_train_batch_size = sys.argv[43]
-train_gradient_accumulation_steps = sys.argv[44]
-train_model_path = sys.argv[45]
-train_resume_from_checkpoint = sys.argv[46]
-train_learning_rate = sys.argv[47]
-train_num_train_epochs = sys.argv[48]
-train_cutoff_len = sys.argv[49]
-train_overwrite_cache = sys.argv[50]
-train_gap_diffusion_loss_weight = sys.argv[51]
-train_gap_grpo_mixed_terminal_filter = sys.argv[52]
-train_gap_grpo_correct_threshold = sys.argv[53]
-train_gap_grpo_min_correct_count = sys.argv[54]
-train_gap_grpo_max_correct_count = sys.argv[55]
+train_save_strategy = sys.argv[3]
+train_logging_strategy = sys.argv[4]
+train_head_only = sys.argv[5] == "true"
+head_only_trainable_modules = sys.argv[6]
+train_dataset = sys.argv[7]
+train_tokenized_path = sys.argv[8]
+train_run_name_base = sys.argv[9]
+train_mix_strategy = sys.argv[10]
+train_interleave_probs = sys.argv[11]
+train_gap_training_mode = sys.argv[12]
+train_gap_rollout_steps = sys.argv[13]
+train_gap_rollout_strategy = sys.argv[14]
+train_gap_rollout_conf_threshold = sys.argv[15]
+train_rollout_scope = sys.argv[16]
+train_gap_reveal_ratio = sys.argv[17]
+train_gap_min_reveal_tokens = sys.argv[18]
+train_gap_remask_threshold = sys.argv[19]
+train_gap_remask_loss_weight = sys.argv[20]
+train_gap_global_loss_weight = sys.argv[21]
+train_gap_remask_default_p_mask = sys.argv[22]
+train_gap_grpo_loss_weight = sys.argv[23]
+train_gap_grpo_num_samples = sys.argv[24]
+train_gap_grpo_num_parents = sys.argv[25]
+train_gap_grpo_min_visible_blocks = sys.argv[26]
+train_gap_grpo_candidate_window_blocks = sys.argv[27]
+train_gap_grpo_diverse_rollbacks = sys.argv[28]
+train_gap_grpo_clip_eps = sys.argv[29]
+train_gap_grpo_entropy_coef = sys.argv[30]
+train_gap_grpo_remask_penalty = sys.argv[31]
+train_gap_grpo_advantage_eps = sys.argv[32]
+train_gap_grpo_sample_prob_eps = sys.argv[33]
+train_gap_grpo_dense_reward_weight = sys.argv[34]
+train_gap_grpo_terminal_reward_weight = sys.argv[35]
+train_gap_grpo_format_reward_weight = sys.argv[36]
+train_gap_grpo_rollout_temperature = sys.argv[37]
+train_gap_grpo_initial_rollout_temperature = sys.argv[38]
+train_gap_grpo_rollout_top_k = sys.argv[39]
+train_gap_grpo_rollout_top_p = sys.argv[40]
+train_disable_gradient_checkpointing = sys.argv[41]
+train_gradient_checkpointing = sys.argv[42]
+train_use_reentrant_gc = sys.argv[43]
+train_gradient_checkpointing_kwargs = sys.argv[44]
+train_per_device_train_batch_size = sys.argv[45]
+train_gradient_accumulation_steps = sys.argv[46]
+train_model_path = sys.argv[47]
+train_resume_from_checkpoint = sys.argv[48]
+train_learning_rate = sys.argv[49]
+train_num_train_epochs = sys.argv[50]
+train_cutoff_len = sys.argv[51]
+train_overwrite_cache = sys.argv[52]
+train_gap_diffusion_loss_weight = sys.argv[53]
+train_gap_grpo_mixed_terminal_filter = sys.argv[54]
+train_gap_grpo_correct_threshold = sys.argv[55]
+train_gap_grpo_min_correct_count = sys.argv[56]
+train_gap_grpo_max_correct_count = sys.argv[57]
 text = config_path.read_text()
 
 
@@ -496,6 +720,8 @@ def set_key(text: str, key: str, value: str) -> str:
 
 
 updated = set_key(text, "save_steps", save_steps)
+updated = set_key(updated, "save_strategy", train_save_strategy)
+updated = set_key(updated, "logging_strategy", train_logging_strategy)
 updated = set_key(updated, "dataset", train_dataset)
 updated = set_key(updated, "tokenized_path", train_tokenized_path)
 updated = set_key(updated, "mix_strategy", train_mix_strategy)

@@ -39,6 +39,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--example-index', type=int, required=True)
     parser.add_argument('--output-dir', required=True)
     parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--noremask-threshold', type=float, default=1.0)
+    parser.add_argument('--remask-threshold', type=float, default=0.30)
+    parser.add_argument('--remask-interval-blocks', type=int, default=2)
+    parser.add_argument('--remask-window-blocks', type=int, default=3)
+    parser.add_argument('--remask-start-tokens', type=int, default=192)
+    parser.add_argument('--remask-prefix-guard-tokens', type=int, default=192)
+    parser.add_argument('--remask-tail-guard-blocks', type=int, default=1)
     return parser.parse_args()
 
 
@@ -274,12 +281,12 @@ def main() -> None:
         example['answer'],
         output_dir,
         setting_name='noremask',
-        remask_threshold=1.0,
-        remask_interval_blocks=1,
-        remask_window_blocks=5,
-        remask_start_tokens=192,
-        remask_prefix_guard_tokens=192,
-        remask_tail_guard_blocks=1,
+        remask_threshold=args.noremask_threshold,
+        remask_interval_blocks=args.remask_interval_blocks,
+        remask_window_blocks=args.remask_window_blocks,
+        remask_start_tokens=args.remask_start_tokens,
+        remask_prefix_guard_tokens=args.remask_prefix_guard_tokens,
+        remask_tail_guard_blocks=args.remask_tail_guard_blocks,
     )
     remask_files = run_setting(
         wrapper,
@@ -287,12 +294,12 @@ def main() -> None:
         example['answer'],
         output_dir,
         setting_name='remask',
-        remask_threshold=0.30,
-        remask_interval_blocks=2,
-        remask_window_blocks=3,
-        remask_start_tokens=192,
-        remask_prefix_guard_tokens=192,
-        remask_tail_guard_blocks=1,
+        remask_threshold=args.remask_threshold,
+        remask_interval_blocks=args.remask_interval_blocks,
+        remask_window_blocks=args.remask_window_blocks,
+        remask_start_tokens=args.remask_start_tokens,
+        remask_prefix_guard_tokens=args.remask_prefix_guard_tokens,
+        remask_tail_guard_blocks=args.remask_tail_guard_blocks,
     )
 
     summary = {

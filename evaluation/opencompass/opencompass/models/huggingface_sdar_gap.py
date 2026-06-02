@@ -22,6 +22,23 @@ from .huggingface_bd3 import (
 )
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw.strip())
+    except Exception:
+        return default
+
+
 def _collect_trace_token_snapshots(
     x: torch.LongTensor,
     window_inputs: torch.LongTensor,
@@ -105,6 +122,53 @@ def _select_window_transfer_tokens(
     return reveal_mask
 
 
+def _augment_window_attention_mask_with_latest_blocks(
+    window_attention_mask: torch.Tensor,
+    block_length: int,
+    peek_latest_blocks: int,
+) -> torch.Tensor:
+    peek_latest_blocks = max(0, int(peek_latest_blocks))
+    if peek_latest_blocks <= 0:
+        return window_attention_mask
+
+    seq_len = int(window_attention_mask.shape[-2])
+    total_blocks = int(math.ceil(seq_len / max(1, block_length)))
+    if total_blocks <= 1:
+        return window_attention_mask
+
+    peek_latest_blocks = min(peek_latest_blocks, total_blocks - 1)
+    latest_block_start = max(0, seq_len - peek_latest_blocks * block_length)
+    if latest_block_start <= 0:
+        return window_attention_mask
+
+    augmented_mask = window_attention_mask.clone()
+    augmented_mask[:, :, :latest_block_start, latest_block_start:seq_len] = 1
+    return augmented_mask
+
+
+def _augment_window_attention_mask_with_visible_tokens(
+    window_attention_mask: torch.Tensor,
+    window_inputs: torch.LongTensor,
+    mask_id: int,
+) -> torch.Tensor:
+    visible_mask = window_inputs.ne(mask_id)
+    if not visible_mask.any():
+        return window_attention_mask
+
+    augmented_mask = window_attention_mask.clone()
+    q_len = int(window_inputs.shape[1])
+    kv_len = int(augmented_mask.shape[-1])
+    if kv_len < q_len:
+        return augmented_mask
+
+    visible_columns = torch.zeros_like(augmented_mask)
+    visible_columns[:, :, :, kv_len - q_len:kv_len] = visible_mask[:, None, None, :].to(
+        dtype=augmented_mask.dtype
+    )
+    augmented_mask = torch.maximum(augmented_mask, visible_columns)
+    return augmented_mask
+
+
 @torch.no_grad()
 def _decode_masked_window(
     model,
@@ -120,6 +184,8 @@ def _decode_masked_window(
     top_p,
     rollout_strategy,
     confidence_threshold,
+    denoise_peek_latest_blocks=0,
+    denoise_full_visible_context=False,
 ):
     rollout_steps = max(1, int(denoising_steps))
     transfer_schedule = get_num_transfer_tokens(block_length, rollout_steps).to(window_inputs.device)
@@ -131,9 +197,23 @@ def _decode_masked_window(
         if not masked_indices.any():
             break
 
+        current_attention_mask = window_attention_mask
+        if denoise_full_visible_context:
+            current_attention_mask = _augment_window_attention_mask_with_visible_tokens(
+                window_attention_mask=current_attention_mask,
+                window_inputs=current_inputs,
+                mask_id=mask_id,
+            )
+        elif denoise_peek_latest_blocks > 0:
+            current_attention_mask = _augment_window_attention_mask_with_latest_blocks(
+                window_attention_mask=current_attention_mask,
+                block_length=block_length,
+                peek_latest_blocks=denoise_peek_latest_blocks,
+            )
+
         outputs = model(
             current_inputs,
-            attention_mask=window_attention_mask,
+            attention_mask=current_attention_mask,
             position_ids=window_position_ids,
             past_key_values=prefix_cache,
             use_cache=True,
@@ -183,6 +263,10 @@ def _select_window_remask_tokens(
     prefix_cache,
     candidate_mask,
     remask_threshold,
+    mask_id,
+    block_length,
+    denoise_peek_latest_blocks=0,
+    denoise_full_visible_context=False,
 ):
     batch_size = window_inputs.shape[0]
     remask_mask = torch.zeros_like(candidate_mask)
@@ -196,9 +280,23 @@ def _select_window_remask_tokens(
     if not candidate_mask.any():
         return remask_mask, best_scores, candidate_counts
 
+    current_attention_mask = window_attention_mask
+    if denoise_full_visible_context:
+        current_attention_mask = _augment_window_attention_mask_with_visible_tokens(
+            window_attention_mask=current_attention_mask,
+            window_inputs=window_inputs,
+            mask_id=mask_id,
+        )
+    elif denoise_peek_latest_blocks > 0:
+        current_attention_mask = _augment_window_attention_mask_with_latest_blocks(
+            window_attention_mask=current_attention_mask,
+            block_length=block_length,
+            peek_latest_blocks=denoise_peek_latest_blocks,
+        )
+
     outputs = model(
         window_inputs,
-        attention_mask=window_attention_mask,
+        attention_mask=current_attention_mask,
         position_ids=window_position_ids,
         past_key_values=prefix_cache,
         use_cache=True,
@@ -240,6 +338,32 @@ def _commit_cached_block(
 
 
 @torch.no_grad()
+def _build_prefix_cache(
+    model,
+    x,
+    block_diffusion_attention_mask,
+    position_ids,
+    prefix_token_end,
+):
+    cache = DynamicCache()
+    if prefix_token_end <= 0:
+        return cache
+
+    cur_x = x[:, :prefix_token_end]
+    cur_attn_mask = block_diffusion_attention_mask[:, :, :prefix_token_end, :prefix_token_end]
+    cur_position_ids = position_ids[:, :prefix_token_end]
+    model(
+        cur_x,
+        attention_mask=cur_attn_mask,
+        position_ids=cur_position_ids,
+        past_key_values=cache,
+        use_cache=True,
+        store_kv=True,
+    )
+    return cache
+
+
+@torch.no_grad()
 def block_diffusion_gap_generate(
     model,
     tokenizer,
@@ -260,6 +384,9 @@ def block_diffusion_gap_generate(
     remask_start_tokens=None,
     remask_prefix_guard_tokens=None,
     remask_tail_guard_blocks=0,
+    strict_prefix_identical=False,
+    denoise_peek_latest_blocks=0,
+    denoise_full_visible_context=False,
     stopping_criteria_sequences=None,
     trace_inputs=None,
 ):
@@ -283,6 +410,9 @@ def block_diffusion_gap_generate(
     else:
         remask_prefix_guard_tokens = max(0, int(remask_prefix_guard_tokens))
     remask_tail_guard_blocks = max(0, int(remask_tail_guard_blocks))
+    strict_prefix_identical = bool(strict_prefix_identical)
+    denoise_peek_latest_blocks = max(0, int(denoise_peek_latest_blocks))
+    denoise_full_visible_context = bool(denoise_full_visible_context)
     remask_disabled = (not gap_enabled) or remask_threshold >= 1.0
     if remask_disabled:
         gap_enabled = False
@@ -303,29 +433,50 @@ def block_diffusion_gap_generate(
     steps_with_remask = torch.zeros(batch_size, dtype=torch.long, device=x.device)
     total_remasked_tokens = torch.zeros(batch_size, dtype=torch.long, device=x.device)
     finished = torch.zeros(batch_size, dtype=torch.bool, device=x.device)
+    has_triggered_remask = False
     event_trace_path = os.getenv('SDAR_REMASK_EVENT_TRACE_PATH')
     event_trace_records = [] if event_trace_path else None
     if trace_inputs is None:
         trace_inputs = [None] * batch_size
 
     if prefill_length > 0:
-        cur_x = x[:, :prefill_length]
-        cur_attn_mask = block_diffusion_attention_mask[:, :, :prefill_length, :prefill_length]
-        cur_position_ids = position_ids[:, :prefill_length]
-        model(
-            cur_x,
-            attention_mask=cur_attn_mask,
-            position_ids=cur_position_ids,
-            past_key_values=prefix_cache,
-            use_cache=True,
-            store_kv=True,
+        prefix_cache = _build_prefix_cache(
+            model=model,
+            x=x,
+            block_diffusion_attention_mask=block_diffusion_attention_mask,
+            position_ids=position_ids,
+            prefix_token_end=prefill_length,
         )
 
     for block_idx in range(prefill_blocks, num_blocks):
         if bool(finished.all().item()):
             break
 
-        while block_idx - window_start_block >= remask_window_blocks:
+        generated_blocks = (block_idx - prefill_blocks) + 1
+        remask_progress = generated_blocks / total_generation_blocks
+        remask_active = gap_enabled and generated_blocks >= first_remask_block
+        if remask_start_tokens is None:
+            remask_active = remask_active and remask_progress >= remask_start_ratio
+        remask_active = remask_active and (generated_blocks - first_remask_block) % remask_interval_blocks == 0
+
+        effective_window_blocks = remask_window_blocks
+        if strict_prefix_identical and not remask_active and not has_triggered_remask:
+            effective_window_blocks = 1
+
+        target_window_start_block = max(prefill_blocks, block_idx + 1 - effective_window_blocks)
+        cache_rebuilt = False
+        if target_window_start_block < window_start_block:
+            window_start_block = target_window_start_block
+            prefix_cache = _build_prefix_cache(
+                model=model,
+                x=x,
+                block_diffusion_attention_mask=block_diffusion_attention_mask,
+                position_ids=position_ids,
+                prefix_token_end=window_start_block * block_length,
+            )
+            cache_rebuilt = True
+
+        while block_idx - window_start_block >= effective_window_blocks:
             commit_start = window_start_block * block_length
             commit_end = commit_start + block_length
             _commit_cached_block(
@@ -361,6 +512,8 @@ def block_diffusion_gap_generate(
             top_p=top_p,
             rollout_strategy=remasking_strategy,
             confidence_threshold=confidence_threshold,
+            denoise_peek_latest_blocks=denoise_peek_latest_blocks,
+            denoise_full_visible_context=denoise_full_visible_context,
         )
         trace_records_by_row = None
         if event_trace_records is not None:
@@ -383,6 +536,11 @@ def block_diffusion_gap_generate(
                     'generated_blocks': None,
                     'total_generation_blocks': int(total_generation_blocks),
                     'first_remask_block': int(first_remask_block),
+                    'strict_prefix_identical': bool(strict_prefix_identical),
+                    'denoise_peek_latest_blocks': int(denoise_peek_latest_blocks),
+                    'denoise_full_visible_context': bool(denoise_full_visible_context),
+                    'effective_window_blocks': int(effective_window_blocks),
+                    'cache_rebuilt': bool(cache_rebuilt),
                     'remask_progress': None,
                     'prompt_length': int(prompt_length),
                     'remask_active': False,
@@ -402,17 +560,15 @@ def block_diffusion_gap_generate(
                     'window_after_token_ids': window_before_token_ids[row_idx],
                 }
 
-        generated_blocks = (block_idx - prefill_blocks) + 1
-        remask_progress = generated_blocks / total_generation_blocks
-        remask_active = gap_enabled and generated_blocks >= first_remask_block
-        if remask_start_tokens is None:
-            remask_active = remask_active and remask_progress >= remask_start_ratio
-        remask_active = remask_active and (generated_blocks - first_remask_block) % remask_interval_blocks == 0
         if trace_records_by_row is not None:
             for row_idx, record in trace_records_by_row.items():
                 record['generated_blocks'] = int(generated_blocks)
                 record['remask_progress'] = float(remask_progress)
                 record['remask_active'] = bool(remask_active)
+                record['denoise_peek_latest_blocks'] = int(denoise_peek_latest_blocks)
+                record['denoise_full_visible_context'] = bool(denoise_full_visible_context)
+                record['effective_window_blocks'] = int(effective_window_blocks)
+                record['cache_rebuilt'] = bool(cache_rebuilt)
 
         if remask_active:
             stop_finished = torch.zeros_like(finished)
@@ -443,6 +599,10 @@ def block_diffusion_gap_generate(
                 prefix_cache=prefix_cache,
                 candidate_mask=candidate_mask,
                 remask_threshold=remask_threshold,
+                mask_id=mask_id,
+                block_length=block_length,
+                denoise_peek_latest_blocks=denoise_peek_latest_blocks,
+                denoise_full_visible_context=denoise_full_visible_context,
             )
             remask_counts = remask_mask.sum(dim=1)
             if trace_records_by_row is not None:
@@ -501,6 +661,8 @@ def block_diffusion_gap_generate(
                     top_p=top_p,
                     rollout_strategy=remasking_strategy,
                     confidence_threshold=confidence_threshold,
+                    denoise_peek_latest_blocks=denoise_peek_latest_blocks,
+                    denoise_full_visible_context=denoise_full_visible_context,
                 )
                 if trace_records_by_row is not None:
                     full_after_token_ids, window_after_token_ids = _collect_trace_token_snapshots(
@@ -514,6 +676,7 @@ def block_diffusion_gap_generate(
                             continue
                         record['generated_after_token_ids'] = full_after_token_ids[row_idx]
                         record['window_after_token_ids'] = window_after_token_ids[row_idx]
+                has_triggered_remask = True
 
         if finished.any():
             window_inputs[finished] = frozen_window_inputs[finished]
@@ -543,6 +706,9 @@ def block_diffusion_gap_generate(
                     'remask_interval_blocks': remask_interval_blocks,
                     'remask_window_blocks': remask_window_blocks,
                     'remask_tail_guard_blocks': remask_tail_guard_blocks,
+                    'strict_prefix_identical': strict_prefix_identical,
+                    'denoise_peek_latest_blocks': denoise_peek_latest_blocks,
+                    'denoise_full_visible_context': denoise_full_visible_context,
                 }
                 f.write(json.dumps(record, ensure_ascii=False) + '\n')
     if event_trace_path and event_trace_records:
@@ -774,6 +940,18 @@ class SDARGapwithChatTemplate(BD3withChatTemplate):
                         generation_kwargs.get('remask_start_tokens', 192),
                     ),
                     remask_tail_guard_blocks=generation_kwargs.get('remask_tail_guard_blocks', 1),
+                    strict_prefix_identical=generation_kwargs.get(
+                        'strict_prefix_identical',
+                        _env_flag('SDAR_STRICT_PREFIX_IDENTICAL', False),
+                    ),
+                    denoise_peek_latest_blocks=generation_kwargs.get(
+                        'denoise_peek_latest_blocks',
+                        _env_int('SDAR_DENOISE_PEEK_LATEST_BLOCKS', 0),
+                    ),
+                    denoise_full_visible_context=generation_kwargs.get(
+                        'denoise_full_visible_context',
+                        _env_flag('SDAR_DENOISE_FULL_VISIBLE_CONTEXT', False),
+                    ),
                     stopping_criteria_sequences=stopping_criteria_sequences,
                     trace_inputs=[inputs[row_idx] for row_idx in row_indices],
                 )[:, group_tokens['input_ids'].shape[1] :]

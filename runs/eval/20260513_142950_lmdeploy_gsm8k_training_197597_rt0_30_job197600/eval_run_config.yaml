@@ -1,0 +1,43 @@
+meta:
+  generated_from: "script/test_gap.sh"
+  defaults_config_path: "/work/leotsia0416/projects/SDAR/script/config/eval.yaml"
+  launch_ts: "1778653790"
+  slurm_job_id: "197600"
+model:
+  model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_197597"
+  model_root: "/work/leotsia0416/projects/SDAR/checkpoint"
+  model_name: "training_197597"
+  torch_dtype: "bfloat16"
+eval:
+  eval_scope: "gsm8k"
+  eval_config: "configs/eval_sdar_lmdeploy_gap_remask.py"
+  decode_backend: "gap"
+  use_remask: true
+  full_dataset: true
+  test_range: ""
+  eval_gpus: "2"
+  infer_batch_size: "16"
+  prompt_bucket_size: "32"
+  block_length: "4"
+  max_new_tokens: "1536"
+  temperature: "0.0"
+  confidence_threshold: "0.95"
+remask:
+  threshold: "0.3"
+  start_ratio: "0.0"
+  start_tokens: "128"
+  prefix_guard_tokens: "128"
+  tail_guard_blocks: "1"
+  interval_blocks: "2"
+  window_blocks: "3"
+  record_remask: true
+  record_remask_events: false
+paths:
+  work_dir: "/work/leotsia0416/projects/SDAR/outputs/eval-learned_remask-pretrained-k16-diag-197597"
+  work_dir_abs: "/work/leotsia0416/projects/SDAR/outputs/eval-learned_remask-pretrained-k16-diag-197597"
+  forward_count_path: "/work/leotsia0416/projects/SDAR/outputs/eval-learned_remask-pretrained-k16-diag-197597/forward_counts_1778653790.jsonl"
+  forward_count_summary_path: "/work/leotsia0416/projects/SDAR/outputs/eval-learned_remask-pretrained-k16-diag-197597/forward_count_summary_1778653790.txt"
+  remask_trace_path: "/work/leotsia0416/projects/SDAR/outputs/eval-learned_remask-pretrained-k16-diag-197597/remask_trace_1778653790.jsonl"
+  lmdeploy_remask_trace_path: "/work/leotsia0416/projects/SDAR/outputs/eval-learned_remask-pretrained-k16-diag-197597/remask_trace_1778653790.jsonl"
+  remask_event_trace_path: ""
+  remask_summary_path: "/work/leotsia0416/projects/SDAR/outputs/eval-learned_remask-pretrained-k16-diag-197597/remask_summary_1778653790.txt"

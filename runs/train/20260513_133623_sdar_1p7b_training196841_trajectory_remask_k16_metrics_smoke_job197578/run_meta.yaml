@@ -1,0 +1,12 @@
+runner: train
+generated_from: script/training.sh
+slurm_job_id: "197578"
+slurm_job_name: "SDAR_traj_metrics"
+train_profile: "hard_math"
+model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_196841"
+resume_from_checkpoint: ""
+dataset: "gsm8k_train_local"
+tokenized_path: "/work/leotsia0416/projects/SDAR/cache/tokenized_gsm8k_train_local_cutoff1024_gap_nopack"
+output_dir: "/work/leotsia0416/projects/SDAR/checkpoint/training_197578"
+launcher_workdir: "/work/leotsia0416/projects/SDAR/training/llama_factory_sdar"
+run_root: "/work/leotsia0416/projects/SDAR/runs/train"

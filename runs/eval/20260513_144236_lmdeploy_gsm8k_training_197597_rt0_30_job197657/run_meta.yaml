@@ -1,0 +1,13 @@
+runner: gap_hf
+generated_from: script/test_gap.sh
+slurm_job_id: "197657"
+slurm_job_name: "SDAR_eval_no_remask_rerun"
+launch_ts: "1778654556"
+model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_197597"
+model_name: "training_197597"
+eval_scope: "gsm8k"
+eval_config: "configs/eval_sdar_lmdeploy_gap_remask.py"
+decode_backend: "gap"
+use_remask: "true"
+work_dir: "/work/leotsia0416/projects/SDAR/outputs/eval-no_remask-pretrained-k16-diag-197597-rerun"
+run_root: "/work/leotsia0416/projects/SDAR/runs/eval"

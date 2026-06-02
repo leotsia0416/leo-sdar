@@ -1,0 +1,141 @@
+
+### model
+model_name_or_path: /work/leotsia0416/projects/SDAR/Models/SDAR-1.7B-Chat-
+train_from_scratch: false
+trust_remote_code: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: freeze
+freeze_vision_tower: true
+freeze_multi_modal_projector: false
+freeze_language_model: false
+gap_enable: true
+gap_training_mode: trajectory_remask
+gap_rollout_steps: 3
+gap_rollout_strategy: low_confidence_dynamic
+gap_rollout_confidence_threshold: 0.95
+gap_rollout_scope: all
+gap_loss_scope: all
+gap_reveal_ratio: 0.25
+gap_min_reveal_tokens: 1
+gap_remask_threshold: 0.3
+gap_remask_window_blocks: 3
+gap_remask_stage_mode: two_stage
+gap_remask_supervision: adv_bce
+gap_remask_adv_warmup_ratio: 0.1
+gap_remask_adv_max_candidates: 1
+gap_remask_loss_weight: 0.0
+gap_noisy_context_loss_weight: 0.05
+gap_global_loss_weight: 0.0
+gap_diffusion_loss_weight: 0.0
+gap_projected_aux_loss_weight: 0.0
+gap_remask_default_p_mask: 1.0
+gap_grpo_loss_weight: 0.0
+gap_grpo_action_granularity: threshold
+gap_grpo_num_samples: 9
+gap_grpo_num_parents: 1
+gap_grpo_min_visible_blocks: 3
+gap_grpo_fixed_visible_blocks: true
+gap_grpo_candidate_window_blocks: 3
+gap_grpo_anchor_bias_power: 2.0
+gap_grpo_clip_eps: 0.15
+gap_grpo_entropy_coef: 0.05
+gap_grpo_remask_penalty: 0.0
+gap_grpo_advantage_eps: 1.0e-4
+gap_grpo_sample_prob_eps: 1.0e-4
+gap_grpo_dense_reward_weight: 0.2
+gap_grpo_terminal_reward_weight: 2.0
+gap_grpo_format_reward_weight: 0.0
+gap_grpo_mixed_terminal_filter: false
+gap_grpo_correct_threshold: 0.5
+gap_grpo_min_correct_count: 1
+gap_grpo_max_correct_count: -1
+gap_grpo_rollout_temperature: 0.7
+gap_grpo_initial_rollout_temperature: 0.7
+gap_grpo_rollout_top_k: 0
+gap_grpo_rollout_top_p: 0.95
+gap_curriculum_enable: true
+gap_curriculum_warmup_ratio: 0.15
+gap_curriculum_min_coupling: 0.25
+# deepspeed: examples/deepspeed/ds_z2_config.json
+gradient_checkpointing: false
+gradient_checkpointing_kwargs: {"use_reentrant": false}
+disable_gradient_checkpointing: true
+
+### dataset
+dataset: gsm8k_train_local
+mix_strategy: concat
+interleave_probs: null
+template: qwen3 # qwen2_vl
+block_length: 4
+cutoff_len: 1024
+truncate_mode: drop # choices: [drop, cut] 多模态推荐 drop
+overwrite_cache: true
+tokenized_path: /work/leotsia0416/projects/SDAR/cache/tokenized_gsm8k_train_local_cutoff1024_gap_nopack
+preprocessing_num_workers: 32
+dataloader_num_workers: 8
+packing: false
+neat_packing: false
+# streaming: true
+
+### output
+output_dir: /work/leotsia0416/projects/SDAR/checkpoint/training_198106
+logging_steps: 1
+save_steps: 1000
+save_total_limit: 30
+plot_loss: true
+overwrite_output_dir: true
+save_only_model: false
+report_to: tensorboard
+
+### train
+run_name: sdar_1p7b_eventcf_smoke_head_only
+include_effective_tokens_per_second: true
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+ddp_find_unused_parameters: true
+use_reentrant_gc: false
+learning_rate: 3e-6
+max_grad_norm: 1.0
+num_train_epochs: 0.0005
+lr_scheduler_type: cosine
+warmup_ratio: 0.10
+bf16: true
+ddp_timeout: 180000000
+resume_from_checkpoint: null
+
+### eval
+# val_size: 0.1
+# per_device_eval_batch_size: 1
+# eval_strategy: steps
+# eval_steps: 500
+gap_grpo_diverse_rollbacks: null
+remask_interval_blocks: 2
+remask_window_blocks: 2
+max_remask_events: 2
+max_remask_ratio_per_event: 0.3
+remask_prob_scale: 0.5
+remask_prob_cap: 0.35
+num_rollout_branches: 8
+lambda_mask: 0.02
+lambda_event: 0.01
+beta_entropy: 0.01
+advantage_eps: 1e-6
+freeze_base_model: true
+use_bce_warmup: false
+remask_parent_selection: pilot
+remask_parent_candidates: 3
+remask_parent_pilot_branches: 4
+remask_parent_min_reward_std: 0.001
+remask_parent_reward_std_warmup_steps: 100
+remask_parent_require_mixed_correctness: true
+remask_parent_mixed_correctness_warmup_steps: 100
+remask_parent_min_visible_blocks: 0
+remask_parent_max_visible_blocks: -1
+remask_trace_credit_mode: event_counterfactual
+remask_trace_gamma: 0.97
+freeze_trainable_layers: 0
+freeze_trainable_modules: all
+freeze_extra_modules: gap_remask_head

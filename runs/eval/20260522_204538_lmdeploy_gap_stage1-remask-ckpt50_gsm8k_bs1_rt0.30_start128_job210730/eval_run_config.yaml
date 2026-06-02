@@ -1,0 +1,22 @@
+meta:
+  generated_from: "script/test.sh"
+  slurm_job_id: "210730"
+  slurm_job_name: "lmdeploy_gap_gsm8k"
+  launch_ts: "1779453938"
+model:
+  model_path: "/work/leotsia0416/projects/SDAR/checkpoint/rollback_depth_pipeline_210039/stage1_remask_warmup/checkpoint-50"
+  model_root: "/work/leotsia0416/projects/SDAR/checkpoint/rollback_depth_pipeline_210039/stage1_remask_warmup"
+  model_name: "stage1-remask-ckpt50"
+eval:
+  eval_scope: "gsm8k"
+  eval_config: "configs/eval_sdar_lmdeploy_gap_remask.py"
+  eval_gpus: "1"
+  infer_batch_size: "1"
+  confidence_threshold: "0.95"
+  block_length: "4"
+  max_new_tokens: "256"
+work:
+  work_dir: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-gsm8k-bs1/20260522_204538_job210730"
+  work_dir_abs: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-gsm8k-bs1/20260522_204538_job210730"
+  run_root: "/work/leotsia0416/projects/SDAR/runs/eval"
+  run_bundle_dir: "/work/leotsia0416/projects/SDAR/runs/eval/20260522_204538_lmdeploy_gap_stage1-remask-ckpt50_gsm8k_bs1_rt0.30_start128_job210730"

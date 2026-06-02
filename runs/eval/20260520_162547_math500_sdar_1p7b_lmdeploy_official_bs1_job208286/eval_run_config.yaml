@@ -1,0 +1,22 @@
+meta:
+  generated_from: "script/test.sh"
+  slurm_job_id: "208286"
+  slurm_job_name: "SDAR_eval_lmdeploy"
+  launch_ts: "1779265547"
+model:
+  model_path: "/work/leotsia0416/projects/SDAR/Models/SDAR-1.7B-Chat-"
+  model_root: "/work/leotsia0416/projects/SDAR/Models"
+  model_name: "SDAR-1.7B-Chat-"
+eval:
+  eval_scope: "math500"
+  eval_config: "configs/eval_sdar_lmdeploy.py"
+  eval_gpus: "2"
+  infer_batch_size: "1"
+  confidence_threshold: "0.95"
+  block_length: "4"
+  max_new_tokens: "1536"
+work:
+  work_dir: "/work/leotsia0416/projects/SDAR/outputs/math500_sdar_1p7b_lmdeploy_official_bs1_20260520_153938"
+  work_dir_abs: "/work/leotsia0416/projects/SDAR/outputs/math500_sdar_1p7b_lmdeploy_official_bs1_20260520_153938"
+  run_root: "/work/leotsia0416/projects/SDAR/runs/eval"
+  run_bundle_dir: "/work/leotsia0416/projects/SDAR/runs/eval/20260520_162547_math500_sdar_1p7b_lmdeploy_official_bs1_job208286"

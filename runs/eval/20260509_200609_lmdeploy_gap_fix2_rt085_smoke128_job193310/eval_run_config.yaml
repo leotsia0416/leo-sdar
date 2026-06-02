@@ -1,0 +1,22 @@
+meta:
+  generated_from: "script/test.sh"
+  slurm_job_id: "193310"
+  slurm_job_name: "lmdeploy_gap_fix2"
+  launch_ts: "1778328369"
+model:
+  model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_173120/checkpoint-250"
+  model_root: "/work/leotsia0416/projects/SDAR/checkpoint/training_173120"
+  model_name: "training_173120-checkpoint-250"
+eval:
+  eval_scope: "gsm8k"
+  eval_config: "configs/eval_sdar_lmdeploy_gap_remask.py"
+  eval_gpus: "1"
+  infer_batch_size: "1"
+  confidence_threshold: "0.95"
+  block_length: "4"
+  max_new_tokens: "128"
+work:
+  work_dir: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-rt085-tp1-smoke128_procstate_20260509_200548"
+  work_dir_abs: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-rt085-tp1-smoke128_procstate_20260509_200548"
+  run_root: "/work/leotsia0416/projects/SDAR/runs/eval"
+  run_bundle_dir: "/work/leotsia0416/projects/SDAR/runs/eval/20260509_200609_lmdeploy_gap_fix2_rt085_smoke128_job193310"

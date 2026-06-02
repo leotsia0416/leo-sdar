@@ -61,6 +61,26 @@ def first_value(value):
     return value
 
 
+def extract_eval_status(detail: dict) -> tuple[str, bool]:
+    pred_value = first_value(detail.get('pred'))
+    correct_value = first_value(detail.get('correct'))
+    if pred_value is not None or correct_value is not None:
+        return str(pred_value), bool(correct_value)
+
+    passed_value = first_value(detail.get('passed'))
+    if passed_value is None:
+        passed_value = first_value(detail.get('is_correct'))
+    if passed_value is not None:
+        return ('passed' if bool(passed_value) else 'failed'), bool(passed_value)
+
+    result_value = first_value(detail.get('result'))
+    if result_value is not None:
+        text = str(result_value)
+        return text, 'passed' in text.lower()
+
+    return 'unknown', False
+
+
 def escape_pre(text: str | None) -> str:
     if not text:
         return '<em>None</em>'
@@ -97,8 +117,7 @@ def record_text(record: dict | None, *, prefix: str, tokenizer, keep_mask_tokens
 def metric_list(detail: dict, trace_records: list[dict], title: str) -> str:
     steps = sum(int(record.get('triggered', False)) for record in trace_records)
     tokens = sum(int(record.get('remasked_tokens', 0)) for record in trace_records)
-    pred_value = first_value(detail.get('pred'))
-    correct_value = first_value(detail.get('correct'))
+    pred_value, correct_value = extract_eval_status(detail)
     return (
         f'<div class="card">'
         f'<h3>{html.escape(title)}</h3>'
@@ -170,10 +189,8 @@ def main() -> None:
     remask_prediction = first_prediction_entry(args.remask_predictions)
     noremask_result = first_result_detail(args.noremask_results)
     remask_result = first_result_detail(args.remask_results)
-    noremask_pred = first_value(noremask_result.get('pred'))
-    remask_pred = first_value(remask_result.get('pred'))
-    noremask_correct = bool(first_value(noremask_result.get('correct')))
-    remask_correct = bool(first_value(remask_result.get('correct')))
+    noremask_pred, noremask_correct = extract_eval_status(noremask_result)
+    remask_pred, remask_correct = extract_eval_status(remask_result)
     tokenizer = AutoTokenizer.from_pretrained(
         args.model_path,
         trust_remote_code=True,

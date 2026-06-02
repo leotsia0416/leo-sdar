@@ -3,6 +3,7 @@
 import atexit
 import json
 import os
+import time
 import types
 from typing import Dict, List, Optional, Union
 
@@ -156,6 +157,20 @@ def _prepare_block_diffusion_batch(prompt, mask_id, gen_length, block_length, de
     )
 
 
+def _append_jsonl_record(output_path: str, record: dict, logger=None):
+    if not output_path:
+        return
+    try:
+        parent = os.path.dirname(output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(output_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(record, ensure_ascii=False) + '\n')
+    except Exception as exc:  # pragma: no cover - diagnostics only
+        if logger is not None:
+            logger.warning(f'Failed to append jsonl record to {output_path}: {exc}')
+
+
 def _install_forward_counter(model, logger, model_path: Optional[str] = None):
     if getattr(model, '_sdar_forward_counter_installed', False):
         return
@@ -181,15 +196,7 @@ def _install_forward_counter(model, logger, model_path: Optional[str] = None):
             'model_class': model.__class__.__name__,
             'forward_calls': int(getattr(model, '_sdar_forward_count', 0)),
         }
-        try:
-            parent = os.path.dirname(output_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(output_path, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(record, ensure_ascii=False) + '\n')
-        except Exception as exc:  # pragma: no cover - diagnostics only
-            if logger is not None:
-                logger.warning(f'Failed to write forward count to {output_path}: {exc}')
+        _append_jsonl_record(output_path, record, logger=logger)
 
     atexit.register(dump_forward_count)
     if logger is not None:
@@ -324,7 +331,8 @@ def block_diffusion_generate(
     top_p=1.0,
     remasking='low_confidence',
     threshold=1.0,
-    stopping_criteria_sequences=None):
+    stopping_criteria_sequences=None,
+    return_stats=False):
     '''
     Args:
         model: Mask predictor.
@@ -343,6 +351,9 @@ def block_diffusion_generate(
     )
     past_key_values = DynamicCache()
     num_blocks = total_length // block_length
+    prefill_forward_calls = 0
+    decode_forward_calls = 0
+    generated_blocks = 0
 
     # calculate prefill_length
     prefill_blocks = input_ids.shape[1] // block_length
@@ -361,6 +372,7 @@ def block_diffusion_generate(
             past_key_values=past_key_values, # 这是一个全局变量
             use_cache=True,
             store_kv=True)
+        prefill_forward_calls += 1
 
     # generate output recursively
     assert block_length % denoising_steps == 0 and block_length >= denoising_steps
@@ -368,6 +380,7 @@ def block_diffusion_generate(
     end_generate = False
     finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=x.device)
     for num_block in range(prefill_blocks, num_blocks):
+        generated_blocks += 1
         cur_x = x[:, num_block * block_length: (num_block + 1) * block_length]
         cur_attn_mask = block_diffusion_attention_mask[
             :,
@@ -386,6 +399,7 @@ def block_diffusion_generate(
                     past_key_values=past_key_values,
                     use_cache=True,
                     store_kv=True)
+                decode_forward_calls += 1
                 break
             else:
                 logits = model(
@@ -395,6 +409,7 @@ def block_diffusion_generate(
                     past_key_values=past_key_values,
                     use_cache=True,
                     store_kv=False).logits
+                decode_forward_calls += 1
 
                 logits_with_noise = add_gumbel_noise(
                     logits, temperature=temperature)
@@ -455,7 +470,25 @@ def block_diffusion_generate(
         if end_generate:
             break
 
-    return x
+    if not return_stats:
+        return x
+
+    stats = {
+        'prefill_forward_calls': int(prefill_forward_calls),
+        'decode_forward_calls': int(decode_forward_calls),
+        'total_generation_forward_calls': int(prefill_forward_calls + decode_forward_calls),
+        'generated_blocks': int(generated_blocks),
+        'generated_token_slots': int(max(0, generated_blocks - prefill_blocks) * block_length),
+        'prefill_blocks': int(prefill_blocks),
+        'num_blocks_total': int(num_blocks),
+        'block_length': int(block_length),
+        'gen_length': int(gen_length),
+        'denoising_steps': int(denoising_steps),
+        'threshold': float(threshold),
+        'remasking': remasking,
+        'stopped_early': bool(end_generate),
+    }
+    return x, stats
 
 
 def forward_add_noise(
@@ -1005,7 +1038,11 @@ class BD3withChatTemplate(BaseModel):
             generation_kwargs['min_new_tokens'] = min_out_len
         generation_kwargs['pad_token_id'] = self.tokenizer.pad_token_id
         stopping_criteria_sequences = _build_stop_token_sequences(stopping_criteria, self.tokenizer)
-        outputs = block_diffusion_generate(
+        efficiency_output_path = os.getenv('SDAR_DECODE_EFFICIENCY_PATH', '').strip()
+        prompt_token_counts = tokens['attention_mask'].sum(dim=1).detach().cpu().tolist()
+        forward_calls_before = int(getattr(self.model, '_sdar_forward_count', 0))
+        wall_time_start = time.perf_counter()
+        outputs, generation_stats = block_diffusion_generate(
             self.model,
             self.tokenizer,
             tokens,
@@ -1020,12 +1057,39 @@ class BD3withChatTemplate(BaseModel):
             remasking=generation_kwargs['remasking'],
             threshold=generation_kwargs['threshold'],
             stopping_criteria_sequences=stopping_criteria_sequences,
-            )[:, tokens["input_ids"].shape[1]:]
+            return_stats=True,
+            )
+        wall_time_sec = time.perf_counter() - wall_time_start
+        forward_calls_after = int(getattr(self.model, '_sdar_forward_count', 0))
+        outputs = outputs[:, tokens["input_ids"].shape[1]:]
 
         decodeds = self.tokenizer.batch_decode(outputs, skip_special_tokens=False)
         decodeds = [t.replace('<|MASK|>', '') for t in decodeds]
         for stop in stopping_criteria:
             decodeds = [t.split(stop)[0] for t in decodeds]
+        final_output_token_counts = []
+        final_output_char_counts = []
+        for decoded in decodeds:
+            token_ids = self.tokenizer.encode(decoded, add_special_tokens=False)
+            final_output_token_counts.append(int(len(token_ids)))
+            final_output_char_counts.append(int(len(decoded)))
+
+        efficiency_record = {
+            'pid': os.getpid(),
+            'model_class': self.model.__class__.__name__,
+            'model_path': getattr(self.model, 'name_or_path', None),
+            'batch_size': int(batch_size),
+            'prompts': messages,
+            'prompt_token_counts': [int(v) for v in prompt_token_counts],
+            'final_output_token_counts': final_output_token_counts,
+            'final_output_char_counts': final_output_char_counts,
+            'wall_time_sec': float(wall_time_sec),
+            'forward_calls_before': int(forward_calls_before),
+            'forward_calls_after': int(forward_calls_after),
+            'forward_calls_batch_delta': int(forward_calls_after - forward_calls_before),
+            **generation_stats,
+        }
+        _append_jsonl_record(efficiency_output_path, efficiency_record, logger=self.logger)
         return decodeds
 
     def get_token_len(self, prompt: str) -> int:

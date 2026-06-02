@@ -1,0 +1,42 @@
+meta:
+  generated_from: "script/test_gap.sh"
+  defaults_config_path: "/work/leotsia0416/projects/SDAR/script/config/eval.yaml"
+  launch_ts: "1777442099"
+  slurm_job_id: "180726"
+model:
+  model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_173120/checkpoint-250"
+  model_root: "/work/leotsia0416/projects/SDAR/checkpoint/training_173120"
+  model_name: "checkpoint-250"
+  torch_dtype: "bfloat16"
+eval:
+  eval_scope: "gsm8k"
+  eval_config: "configs/eval_sdar_gap_hf.py"
+  decode_backend: "gap"
+  use_remask: true
+  full_dataset: true
+  test_range: ""
+  eval_gpus: "2"
+  infer_batch_size: "8"
+  prompt_bucket_size: "32"
+  block_length: "4"
+  max_new_tokens: "1536"
+  temperature: "0.0"
+  confidence_threshold: "0.95"
+remask:
+  threshold: "0.90"
+  start_ratio: "0.0"
+  start_tokens: "128"
+  prefix_guard_tokens: "96"
+  tail_guard_blocks: "1"
+  interval_blocks: "2"
+  window_blocks: "3"
+  record_remask: true
+  record_remask_events: false
+paths:
+  work_dir: "./outputs/gsm8k_ckpt250_rt090_cad128_pg96_bs8_20260429"
+  work_dir_abs: "/work/leotsia0416/projects/SDAR/evaluation/opencompass/outputs/gsm8k_ckpt250_rt090_cad128_pg96_bs8_20260429"
+  forward_count_path: "/work/leotsia0416/projects/SDAR/evaluation/opencompass/outputs/gsm8k_ckpt250_rt090_cad128_pg96_bs8_20260429/forward_counts_1777442099.jsonl"
+  forward_count_summary_path: "/work/leotsia0416/projects/SDAR/evaluation/opencompass/outputs/gsm8k_ckpt250_rt090_cad128_pg96_bs8_20260429/forward_count_summary_1777442099.txt"
+  remask_trace_path: "/work/leotsia0416/projects/SDAR/evaluation/opencompass/outputs/gsm8k_ckpt250_rt090_cad128_pg96_bs8_20260429/remask_trace_1777442099.jsonl"
+  remask_event_trace_path: ""
+  remask_summary_path: "/work/leotsia0416/projects/SDAR/evaluation/opencompass/outputs/gsm8k_ckpt250_rt090_cad128_pg96_bs8_20260429/remask_summary_1777442099.txt"

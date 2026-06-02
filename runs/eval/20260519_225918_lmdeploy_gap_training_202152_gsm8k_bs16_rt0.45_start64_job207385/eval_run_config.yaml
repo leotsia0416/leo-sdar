@@ -1,0 +1,22 @@
+meta:
+  generated_from: "script/test.sh"
+  slurm_job_id: "207385"
+  slurm_job_name: "lmdeploy_gap_gsm8k"
+  launch_ts: "1779202758"
+model:
+  model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_202152"
+  model_root: "/work/leotsia0416/projects/SDAR/checkpoint"
+  model_name: "training_202152"
+eval:
+  eval_scope: "gsm8k"
+  eval_config: "configs/eval_sdar_lmdeploy_gap_remask.py"
+  eval_gpus: "1"
+  infer_batch_size: "16"
+  confidence_threshold: "0.95"
+  block_length: "4"
+  max_new_tokens: "1536"
+work:
+  work_dir: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-gsm8k-bs1/20260519_225918_job207385"
+  work_dir_abs: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-gsm8k-bs1/20260519_225918_job207385"
+  run_root: "/work/leotsia0416/projects/SDAR/runs/eval"
+  run_bundle_dir: "/work/leotsia0416/projects/SDAR/runs/eval/20260519_225918_lmdeploy_gap_training_202152_gsm8k_bs16_rt0.45_start64_job207385"

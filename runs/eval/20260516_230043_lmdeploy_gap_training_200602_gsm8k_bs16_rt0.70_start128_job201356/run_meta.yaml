@@ -1,0 +1,10 @@
+runner: lmdeploy
+generated_from: script/test.sh
+slurm_job_id: "201356"
+slurm_job_name: "lmdeploy_gap_gsm8k"
+launch_ts: "1778943643"
+model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_200602"
+model_name: "training_200602"
+eval_scope: "gsm8k"
+work_dir: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-gsm8k-bs16/training_200602_rt070_20260516_230041"
+run_root: "/work/leotsia0416/projects/SDAR/runs/eval"

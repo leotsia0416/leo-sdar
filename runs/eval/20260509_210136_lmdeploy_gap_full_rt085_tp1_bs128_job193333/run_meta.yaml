@@ -1,0 +1,10 @@
+runner: lmdeploy
+generated_from: script/test.sh
+slurm_job_id: "193333"
+slurm_job_name: "lmdeploy_gap_bs128"
+launch_ts: "1778331696"
+model_path: "/work/leotsia0416/projects/SDAR/checkpoint/training_173120/checkpoint-250"
+model_name: "training_173120-checkpoint-250"
+eval_scope: "gsm8k"
+work_dir: "/work/leotsia0416/projects/SDAR/outputs/eval-lmdeploy-gap-remask-rt085-tp1-bs128-full_20260509_210116"
+run_root: "/work/leotsia0416/projects/SDAR/runs/eval"
