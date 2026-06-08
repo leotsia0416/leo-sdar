@@ -193,3 +193,13 @@ JetEngine/
 *.vsix
 *.pdf
 artifacts/html/
+
+# SDAR runtime artifacts
+runs/
+logs/
+checkpoint/
+training/local_data/
+training/smoke_ckpt/
+training/tune_ckpt/
+*.out
+*.err
