@@ -14,6 +14,23 @@
 set -euo pipefail
 
 REPO_ROOT="/work/leotsia0416/projects/SDAR"
+EVAL_PYTHON="${EVAL_ENV_PREFIX:-${REPO_ROOT}/.venv}/bin/python"
+
+if [[ ! -x "${EVAL_PYTHON}" ]]; then
+  echo "Missing evaluation Python: ${EVAL_PYTHON}" >&2
+  exit 1
+fi
+
+"${EVAL_PYTHON}" - <<'PY'
+try:
+    import latex2sympy2_extended  # noqa: F401
+    import math_verify  # noqa: F401
+except ImportError as exc:
+    raise SystemExit(
+        "MATH-500 evaluator dependencies are missing. Install them with: "
+        "uv pip install --python .venv/bin/python math-verify latex2sympy2-extended"
+    ) from exc
+PY
 
 resolve_latest_training_root() {
   if [[ ! -d "${REPO_ROOT}/checkpoint" ]]; then

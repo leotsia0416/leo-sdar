@@ -42,14 +42,44 @@ def main():
             gap_remask_threshold=remask_threshold,
             gap_remask_interval_blocks=remask_interval_blocks,
             gap_remask_start_block=remask_start_block,
+            gap_remask_prefix_guard_tokens=int(
+                os.environ.get(
+                    'SDAR_REMASK_PREFIX_GUARD_TOKENS',
+                    str(remask_start_tokens),
+                )
+            ),
+            gap_remask_tail_guard_blocks=int(
+                os.environ.get('SDAR_REMASK_TAIL_GUARD_BLOCKS', '1')
+            ),
             gap_regenerate_window_blocks=int(
                 os.environ.get('SDAR_GAP_REGENERATE_WINDOW_BLOCKS', '1')
+            ),
+            gap_regenerate_check_interval_blocks=int(
+                os.environ.get(
+                    'SDAR_GAP_REGENERATE_CHECK_INTERVAL_BLOCKS',
+                    os.environ.get('SDAR_REMASK_INTERVAL_BLOCKS', '1'),
+                )
             ),
             gap_regenerate_max_total_rollbacks=int(
                 os.environ.get('SDAR_GAP_REGENERATE_MAX_TOTAL_ROLLBACKS', '1')
             ),
             gap_regenerate_max_total_tokens=int(
                 os.environ.get('SDAR_GAP_REGENERATE_MAX_TOTAL_TOKENS', '4')
+            ),
+            gap_regenerate_sampling_top_k=int(
+                os.environ.get('SDAR_GAP_REGENERATE_SAMPLING_TOP_K', '8')
+            ),
+            gap_regenerate_sampling_top_p=float(
+                os.environ.get('SDAR_GAP_REGENERATE_SAMPLING_TOP_P', '0.95')
+            ),
+            gap_regenerate_sampling_temperature=float(
+                os.environ.get(
+                    'SDAR_GAP_REGENERATE_SAMPLING_TEMPERATURE',
+                    '0.8',
+                )
+            ),
+            gap_regenerate_seed=int(
+                os.environ.get('SDAR_GAP_REGENERATE_SEED', '20260615')
             ),
         ),
         generation_kwargs=dict(

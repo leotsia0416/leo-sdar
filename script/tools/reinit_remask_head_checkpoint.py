@@ -16,8 +16,12 @@ from safetensors.torch import save_file
 REMASK_HEAD_KEYS = (
     "gap_remask_head.up_proj.weight",
     "gap_remask_head.up_proj.bias",
+    "gap_remask_head.conf_proj.weight",
+    "gap_remask_head.conf_proj.bias",
     "gap_remask_head.down_proj.weight",
     "gap_remask_head.down_proj.bias",
+    "gap_remask_head.base_scale",
+    "gap_remask_head.residual_scale",
 )
 
 
@@ -78,12 +82,23 @@ def reinit_head_tensors(tensors: dict[str, torch.Tensor], config: dict, seed: in
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
 
-    for key in ("gap_remask_head.up_proj.weight", "gap_remask_head.down_proj.weight"):
+    for key in (
+        "gap_remask_head.up_proj.weight",
+        "gap_remask_head.conf_proj.weight",
+        "gap_remask_head.down_proj.weight",
+    ):
         tensor = tensors[key]
         tensors[key] = torch.empty_like(tensor).normal_(mean=0.0, std=std, generator=generator)
 
-    for key in ("gap_remask_head.up_proj.bias", "gap_remask_head.down_proj.bias"):
+    for key in (
+        "gap_remask_head.up_proj.bias",
+        "gap_remask_head.conf_proj.bias",
+        "gap_remask_head.down_proj.bias",
+    ):
         tensors[key] = torch.zeros_like(tensors[key])
+
+    tensors["gap_remask_head.base_scale"] = torch.ones_like(tensors["gap_remask_head.base_scale"])
+    tensors["gap_remask_head.residual_scale"] = torch.ones_like(tensors["gap_remask_head.residual_scale"])
 
 
 def write_safetensors(source: Path, output: Path, config: dict, seed: int) -> None:

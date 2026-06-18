@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH -A MST114566
 #SBATCH -J SDAR_eval_gap_hf
-#SBATCH -p normal,normal2
+#SBATCH -p normal
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:2
-#SBATCH --cpus-per-task=24
+#SBATCH --gres=gpu:H200:8
+#SBATCH --cpus-per-task=56
 #SBATCH --time=20:00:00
 #SBATCH -o /work/leotsia0416/projects/SDAR/logs/test_gap_%j.out
 #SBATCH -e /work/leotsia0416/projects/SDAR/logs/test_gap_%j.err
@@ -14,7 +14,13 @@
 set -euo pipefail
 
 REPO_ROOT="/work/leotsia0416/projects/SDAR"
-EVAL_ENV_PREFIX="${EVAL_ENV_PREFIX:-/work/leotsia0416/sdar_eval}"
+if [[ -z "${EVAL_ENV_PREFIX:-}" ]]; then
+  if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+    EVAL_ENV_PREFIX="${REPO_ROOT}/.venv"
+  else
+    EVAL_ENV_PREFIX="/work/leotsia0416/sdar_eval"
+  fi
+fi
 
 normalize_bool() {
   local value="${1:-}"
@@ -29,6 +35,44 @@ normalize_bool() {
   esac
 }
 
+is_gsm8k_scope() {
+  [[ "${SDAR_EVAL_SCOPE:-gsm8k}" == "gsm8k" ]]
+}
+
+ensure_gsm8k_dataset() {
+  local dataset_root="${1:?missing dataset root}"
+  local train_file="${dataset_root}/train.jsonl"
+  local test_file="${dataset_root}/test.jsonl"
+
+  if [[ -f "${train_file}" && -f "${test_file}" ]]; then
+    return 0
+  fi
+
+  mkdir -p "${dataset_root}"
+  "${EVAL_ENV_PREFIX}/bin/python" - "${dataset_root}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from datasets import load_dataset
+
+dataset_root = Path(sys.argv[1])
+dataset_root.mkdir(parents=True, exist_ok=True)
+
+for split in ("train", "test"):
+    dataset_file = dataset_root / f"{split}.jsonl"
+    dataset = load_dataset("openai/gsm8k", "main", split=split)
+    with dataset_file.open("w", encoding="utf-8") as f:
+        for record in dataset:
+            f.write(json.dumps({
+                "question": record["question"],
+                "answer": record["answer"],
+            }, ensure_ascii=False) + "\n")
+
+print(dataset_root)
+PY
+}
+
 export PATH="${EVAL_ENV_PREFIX}/bin:${PATH}"
 export PYTHONNOUSERSITE=1
 cd "${REPO_ROOT}/evaluation/opencompass"
@@ -39,6 +83,19 @@ resolve_latest_training_root() {
     return 0
   fi
   find "${REPO_ROOT}/checkpoint" -mindepth 1 -maxdepth 1 -type d -name 'training_*' | sort -V | tail -n 1
+}
+
+resolve_latest_rollback_root() {
+  if [[ ! -d "${REPO_ROOT}/checkpoint" ]]; then
+    return 0
+  fi
+
+  if [[ -d "${REPO_ROOT}/checkpoint/rollback_depth_policy_%j" ]]; then
+    printf '%s\n' "${REPO_ROOT}/checkpoint/rollback_depth_policy_%j"
+    return 0
+  fi
+
+  find "${REPO_ROOT}/checkpoint" -mindepth 1 -maxdepth 1 -type d -name 'rollback_depth_policy*' | sort -V | tail -n 1
 }
 
 resolve_latest_checkpoint_dir() {
@@ -75,10 +132,31 @@ validate_hf_model_dir() {
   fi
 }
 
-DEFAULT_CHECKPOINT_ROOT="$(resolve_latest_training_root)"
-DEFAULT_MODEL_PATH="$(resolve_latest_checkpoint_dir "${DEFAULT_CHECKPOINT_ROOT}")"
+resolve_best_model_dir() {
+  local checkpoint_root="${1:-}"
+  local latest_checkpoint=""
+  if [[ -z "${checkpoint_root}" || ! -d "${checkpoint_root}" ]]; then
+    return 0
+  fi
+
+  if [[ -f "${checkpoint_root}/config.json" ]] && has_model_weights "${checkpoint_root}"; then
+    printf '%s\n' "${checkpoint_root}"
+    return 0
+  fi
+
+  latest_checkpoint="$(resolve_latest_checkpoint_dir "${checkpoint_root}")"
+  if [[ -n "${latest_checkpoint}" ]]; then
+    printf '%s\n' "${latest_checkpoint}"
+  fi
+}
+
+DEFAULT_CHECKPOINT_ROOT="$(resolve_latest_rollback_root)"
+if [[ -z "${DEFAULT_CHECKPOINT_ROOT}" ]]; then
+  DEFAULT_CHECKPOINT_ROOT="$(resolve_latest_training_root)"
+fi
+DEFAULT_MODEL_PATH="$(resolve_best_model_dir "${DEFAULT_CHECKPOINT_ROOT}")"
 if [[ -z "${DEFAULT_MODEL_PATH}" ]]; then
-  DEFAULT_MODEL_PATH="${REPO_ROOT}/Models/SDAR-1.7B-Chat-"
+  DEFAULT_MODEL_PATH="${REPO_ROOT}/Models/SDAR-1.7B-Chat"
 fi
 DEFAULT_BLOCK_LENGTH="${SDAR_BLOCK_LENGTH:-4}"
 DEFAULT_USE_REMASK="${SDAR_USE_REMASK:-true}"
@@ -86,6 +164,9 @@ DEFAULT_REMASK_THRESHOLD="${SDAR_REMASK_THRESHOLD:-0.5}"
 DEFAULT_REMASK_START_RATIO="${SDAR_REMASK_START_RATIO:-0.0}"
 DEFAULT_REMASK_INTERVAL_BLOCKS="${SDAR_REMASK_INTERVAL_BLOCKS:-1}"
 DEFAULT_REMASK_WINDOW_BLOCKS="${SDAR_REMASK_WINDOW_BLOCKS:-5}"
+DEFAULT_MAX_REMASK_CANDIDATES="${SDAR_MAX_REMASK_CANDIDATES:-1}"
+DEFAULT_REMASK_POLICY="${SDAR_REMASK_POLICY:-gap_head}"
+DEFAULT_REMASK_BUDGET_RATIO="${SDAR_REMASK_BUDGET_RATIO:-0.0}"
 DEFAULT_REMASK_START_TOKENS="${SDAR_REMASK_START_TOKENS:-192}"
 DEFAULT_REMASK_PREFIX_GUARD_TOKENS="${SDAR_REMASK_PREFIX_GUARD_TOKENS:-192}"
 DEFAULT_REMASK_TAIL_GUARD_BLOCKS="${SDAR_REMASK_TAIL_GUARD_BLOCKS:-1}"
@@ -94,8 +175,8 @@ DEFAULT_TEMPERATURE="${SDAR_TEMPERATURE:-0.0}"
 DEFAULT_ACC_MONITOR_INTERVAL="${SDAR_ACC_MONITOR_INTERVAL:-30}"
 DEFAULT_CONFIDENCE_THRESHOLD_REMASK="0.95"
 DEFAULT_CONFIDENCE_THRESHOLD_BASE="0.95"
-DEFAULT_EVAL_GPUS_REMASK="2"
-DEFAULT_EVAL_GPUS_BASE="2"
+DEFAULT_EVAL_GPUS_REMASK="8"
+DEFAULT_EVAL_GPUS_BASE="8"
 DEFAULT_INFER_BATCH_SIZE_REMASK="1"
 DEFAULT_INFER_BATCH_SIZE_NOREMASK="32"
 DEFAULT_INFER_BATCH_SIZE_BASE="1"
@@ -139,6 +220,10 @@ default_remask_threshold() {
   if [[ -n "${SDAR_REMASK_THRESHOLD:-}" ]]; then
     printf '%s\n' "${SDAR_REMASK_THRESHOLD}"
   else
+    if is_gsm8k_scope; then
+      printf '%s\n' "0.50"
+      return 0
+    fi
     model_config_default "gap_remask_threshold" "0.5"
   fi
 }
@@ -160,19 +245,41 @@ default_remask_window_blocks() {
 }
 
 default_remask_start_tokens() {
-  printf '%s\n' "${SDAR_REMASK_START_TOKENS:-${DEFAULT_REMASK_START_TOKENS}}"
+  if [[ -n "${SDAR_REMASK_START_TOKENS:-}" ]]; then
+    printf '%s\n' "${SDAR_REMASK_START_TOKENS}"
+  elif is_gsm8k_scope; then
+    printf '%s\n' "64"
+  else
+    printf '%s\n' "${DEFAULT_REMASK_START_TOKENS}"
+  fi
+}
+
+default_max_remask_candidates() {
+  if [[ -n "${SDAR_MAX_REMASK_CANDIDATES:-}" ]]; then
+    printf '%s\n' "${SDAR_MAX_REMASK_CANDIDATES}"
+  else
+    model_config_default "gap_remask_adv_max_candidates" "1"
+  fi
 }
 
 default_remask_prefix_guard_tokens() {
   if [[ -n "${SDAR_REMASK_PREFIX_GUARD_TOKENS:-}" ]]; then
     printf '%s\n' "${SDAR_REMASK_PREFIX_GUARD_TOKENS}"
+  elif is_gsm8k_scope; then
+    printf '%s\n' "64"
   else
     default_remask_start_tokens
   fi
 }
 
 default_remask_tail_guard_blocks() {
-  printf '%s\n' "${SDAR_REMASK_TAIL_GUARD_BLOCKS:-${DEFAULT_REMASK_TAIL_GUARD_BLOCKS}}"
+  if [[ -n "${SDAR_REMASK_TAIL_GUARD_BLOCKS:-}" ]]; then
+    printf '%s\n' "${SDAR_REMASK_TAIL_GUARD_BLOCKS}"
+  elif is_gsm8k_scope; then
+    printf '%s\n' "0"
+  else
+    printf '%s\n' "${DEFAULT_REMASK_TAIL_GUARD_BLOCKS}"
+  fi
 }
 
 use_remask_mode() {
@@ -319,6 +426,8 @@ build_model_abbr() {
   local remask_start_ratio=""
   local remask_interval_blocks=""
   local remask_window_blocks=""
+  local remask_policy=""
+  local remask_budget_ratio=""
   local remask_start_tokens=""
   local remask_prefix_guard_tokens=""
   local remask_tail_guard_blocks=""
@@ -331,6 +440,8 @@ build_model_abbr() {
   remask_start_ratio="$(default_remask_start_ratio)"
   remask_interval_blocks="$(default_remask_interval_blocks)"
   remask_window_blocks="$(default_remask_window_blocks)"
+  remask_policy="${SDAR_REMASK_POLICY:-${DEFAULT_REMASK_POLICY}}"
+  remask_budget_ratio="${SDAR_REMASK_BUDGET_RATIO:-${DEFAULT_REMASK_BUDGET_RATIO}}"
   remask_start_tokens="$(default_remask_start_tokens)"
   remask_prefix_guard_tokens="$(default_remask_prefix_guard_tokens)"
   remask_tail_guard_blocks="$(default_remask_tail_guard_blocks)"
@@ -342,7 +453,7 @@ build_model_abbr() {
       "$(format_threshold "${confidence_threshold}")" \
       "$(format_threshold "${remask_threshold}")" \
       "$(format_threshold "${DEFAULT_TEMPERATURE}")" \
-      "$(format_threshold "${remask_start_ratio}")-ri${remask_interval_blocks}-rw${remask_window_blocks}-rstk${remask_start_tokens}-pg${remask_prefix_guard_tokens}-tg${remask_tail_guard_blocks}"
+      "$(format_threshold "${remask_start_ratio}")-ri${remask_interval_blocks}-rw${remask_window_blocks}-rp${remask_policy}-rb$(format_threshold "${remask_budget_ratio}")-rstk${remask_start_tokens}-pg${remask_prefix_guard_tokens}-tg${remask_tail_guard_blocks}"
   else
     printf '%s-b%s-thr%s\n' \
       "${model_name}" \
@@ -453,9 +564,6 @@ run_all_checkpoints() {
 }
 
 DEFAULT_RUN_ALL_CHECKPOINTS="false"
-if [[ -z "${SDAR_EVAL_ALL_CHECKPOINTS:-}" && -z "${SDAR_MODEL_PATH:-}" && -n "${DEFAULT_CHECKPOINT_ROOT:-}" ]]; then
-  DEFAULT_RUN_ALL_CHECKPOINTS="true"
-fi
 RUN_ALL_CHECKPOINTS="$(normalize_bool "${SDAR_EVAL_ALL_CHECKPOINTS:-${DEFAULT_RUN_ALL_CHECKPOINTS}}")"
 if [[ "${RUN_ALL_CHECKPOINTS}" == "true" ]]; then
   run_all_checkpoints
@@ -484,6 +592,14 @@ fi
 validate_hf_model_dir "${SDAR_MODEL_PATH}"
 
 export SDAR_USE_REMASK="$(use_remask_mode)"
+export SDAR_EVAL_SCOPE="${SDAR_EVAL_SCOPE:-gsm8k}"
+if [[ -z "${SDAR_GSM8K_PATH:-}" ]]; then
+  if [[ -d "/work/leotsia0416/datasets/gsm8k" ]]; then
+    export SDAR_GSM8K_PATH="/work/leotsia0416/datasets/gsm8k"
+  else
+    export SDAR_GSM8K_PATH="${REPO_ROOT}/cache/gsm8k"
+  fi
+fi
 export SDAR_EVAL_GPUS="${SDAR_EVAL_GPUS:-$(default_eval_gpus)}"
 export SDAR_INFER_BATCH_SIZE="${SDAR_INFER_BATCH_SIZE:-$(default_infer_batch_size)}"
 export SDAR_CONFIDENCE_THRESHOLD="${SDAR_CONFIDENCE_THRESHOLD:-$(default_confidence_threshold)}"
@@ -491,6 +607,9 @@ export SDAR_REMASK_THRESHOLD="${SDAR_REMASK_THRESHOLD:-$(default_remask_threshol
 export SDAR_REMASK_START_RATIO="${SDAR_REMASK_START_RATIO:-$(default_remask_start_ratio)}"
 export SDAR_REMASK_INTERVAL_BLOCKS="${SDAR_REMASK_INTERVAL_BLOCKS:-$(default_remask_interval_blocks)}"
 export SDAR_REMASK_WINDOW_BLOCKS="${SDAR_REMASK_WINDOW_BLOCKS:-$(default_remask_window_blocks)}"
+export SDAR_MAX_REMASK_CANDIDATES="${SDAR_MAX_REMASK_CANDIDATES:-$(default_max_remask_candidates)}"
+export SDAR_REMASK_POLICY="${SDAR_REMASK_POLICY:-${DEFAULT_REMASK_POLICY}}"
+export SDAR_REMASK_BUDGET_RATIO="${SDAR_REMASK_BUDGET_RATIO:-${DEFAULT_REMASK_BUDGET_RATIO}}"
 export SDAR_REMASK_START_TOKENS="${SDAR_REMASK_START_TOKENS:-$(default_remask_start_tokens)}"
 export SDAR_REMASK_PREFIX_GUARD_TOKENS="${SDAR_REMASK_PREFIX_GUARD_TOKENS:-$(default_remask_prefix_guard_tokens)}"
 export SDAR_REMASK_TAIL_GUARD_BLOCKS="${SDAR_REMASK_TAIL_GUARD_BLOCKS:-$(default_remask_tail_guard_blocks)}"
@@ -508,6 +627,10 @@ export HF_HOME="${SDAR_MODEL_ROOT}/hf"
 export HF_HUB_CACHE="${HF_HOME}/hub"
 export HF_DATASETS_CACHE="${HF_HOME}/datasets"
 mkdir -p "$SDAR_MODEL_ROOT" "$HF_HOME" "$HF_HUB_CACHE" "$HF_DATASETS_CACHE"
+
+if [[ "${SDAR_EVAL_SCOPE}" == "gsm8k" ]]; then
+  ensure_gsm8k_dataset "${SDAR_GSM8K_PATH}"
+fi
 
 export NCCL_ASYNC_ERROR_HANDLING=1
 export NCCL_BLOCKING_WAIT=1
@@ -880,13 +1003,15 @@ PY
 
 echo "Using model path: ${SDAR_MODEL_PATH}" >&2
 echo "Using eval config: ${SDAR_EVAL_CONFIG}" >&2
+echo "Eval scope: ${SDAR_EVAL_SCOPE}" >&2
 echo "Use remask: ${SDAR_USE_REMASK}" >&2
 echo "Decode backend: ${SDAR_DECODE_BACKEND}" >&2
 echo "Infer batch size: ${SDAR_INFER_BATCH_SIZE}" >&2
 echo "Eval workers: ${SDAR_EVAL_GPUS}" >&2
 echo "Prompt bucket size: ${SDAR_PROMPT_BUCKET_SIZE}" >&2
 echo "Remask cadence: start_ratio=${SDAR_REMASK_START_RATIO}, start_tokens=${SDAR_REMASK_START_TOKENS}, interval_blocks=${SDAR_REMASK_INTERVAL_BLOCKS}" >&2
-echo "Remask guards: prefix_guard_tokens=${SDAR_REMASK_PREFIX_GUARD_TOKENS}, tail_guard_blocks=${SDAR_REMASK_TAIL_GUARD_BLOCKS}, window_blocks=${SDAR_REMASK_WINDOW_BLOCKS}" >&2
+echo "Remask guards: prefix_guard_tokens=${SDAR_REMASK_PREFIX_GUARD_TOKENS}, tail_guard_blocks=${SDAR_REMASK_TAIL_GUARD_BLOCKS}, window_blocks=${SDAR_REMASK_WINDOW_BLOCKS}, topk=${SDAR_MAX_REMASK_CANDIDATES}" >&2
+echo "Remask policy: ${SDAR_REMASK_POLICY}, budget_ratio=${SDAR_REMASK_BUDGET_RATIO}" >&2
 echo "Running accuracy monitor interval: ${SDAR_ACC_MONITOR_INTERVAL}s" >&2
 if [[ -n "${SDAR_GSM8K_PATH:-}" ]]; then
   echo "GSM8K dataset path: ${SDAR_GSM8K_PATH}" >&2

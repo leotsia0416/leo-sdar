@@ -281,11 +281,19 @@ class BaseModelArguments:
     )
     gap_grpo_num_parents: Optional[int] = field(
         default=None,
-        metadata={"help": "Number of parent rollouts sampled per state before constructing paired no-remask/remask GAP GRPO branches."},
+        metadata={"help": "Number of parent rollouts sampled per state before sampling remask-action branches for GAP GRPO."},
+    )
+    gap_grpo_action_granularity: Optional[str] = field(
+        default=None,
+        metadata={"help": "Action space used by GAP GRPO, such as threshold, block_topk, or rollback_depth."},
     )
     gap_grpo_min_visible_blocks: Optional[int] = field(
         default=None,
         metadata={"help": "Minimum number of generated answer blocks before GAP GRPO may start rollback/remask branching."},
+    )
+    gap_grpo_fixed_visible_blocks: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Whether GAP GRPO should keep the visible prefix length fixed when sampling same-state parent branches."},
     )
     gap_grpo_candidate_window_blocks: Optional[int] = field(
         default=None,
@@ -314,6 +322,18 @@ class BaseModelArguments:
     gap_grpo_advantage_eps: Optional[float] = field(
         default=None,
         metadata={"help": "Numerical stabilizer used when normalizing GAP GRPO rewards into advantages."},
+    )
+    gap_grpo_value_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Loss weight for the GAP GRPO diffusion value head."},
+    )
+    gap_grpo_value_baseline_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Blend weight for using the GAP GRPO value head as an advantage baseline."},
+    )
+    gap_grpo_use_baseline_branch: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Whether GAP GRPO should include a no-remask baseline branch when computing reward gains and debug outputs."},
     )
     gap_grpo_sample_prob_eps: Optional[float] = field(
         default=None,
@@ -359,9 +379,69 @@ class BaseModelArguments:
         default=None,
         metadata={"help": "Top-k truncation used for stochastic GAP GRPO proposal sampling. 0 disables top-k truncation."},
     )
+    gap_rollback_max_blocks: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum rollback depth in answer blocks considered by rollback-depth GAP GRPO."},
+    )
+    gap_rollback_age_threshold_slope: Optional[float] = field(
+        default=None,
+        metadata={"help": "Slope controlling how rollback eligibility changes with block age for rollback-depth GAP GRPO."},
+    )
+    gap_rollback_token_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Per-token rollback cost used when scoring rollback-depth GAP GRPO actions."},
+    )
+    gap_rollback_depth_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Additional cost applied to deeper rollback actions in rollback-depth GAP GRPO."},
+    )
+    gap_rollback_churn_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Penalty applied to rollback actions that cause excessive remask churn."},
+    )
     gap_grpo_rollout_top_p: Optional[float] = field(
         default=None,
         metadata={"help": "Top-p truncation used for stochastic GAP GRPO proposal sampling. 1.0 disables top-p truncation."},
+    )
+    gap_grpo_terminal_rollout_strategy: Optional[Literal["sequential", "low_confidence_static", "low_confidence_dynamic"]] = field(
+        default=None,
+        metadata={"help": "Reveal strategy used only for terminal GAP GRPO rollouts after the teacher-forced frontier state is prepared."},
+    )
+    gap_grpo_terminal_rollout_scope: Optional[Literal["all", "frontier_block"]] = field(
+        default=None,
+        metadata={"help": "Reveal scope used only for terminal GAP GRPO rollouts after the teacher-forced frontier state is prepared."},
+    )
+    gap_grpo_kl_coef: Optional[float] = field(
+        default=None,
+        metadata={"help": "Coefficient of the reference-policy KL penalty applied during GAP GRPO training."},
+    )
+    gap_grpo_ref_model_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "Reference model path used to compute the GAP GRPO KL anchor."},
+    )
+    gap_grpo_sft_ce_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Weight of the clean supervised causal cross-entropy anchor used alongside GAP GRPO."},
+    )
+    gap_grpo_branch_debug_interval: Optional[int] = field(
+        default=None,
+        metadata={"help": "Print a compact GAP GRPO branch snapshot every N optimizer steps on rank 0. Disabled when unset or <= 0."},
+    )
+    gap_grpo_branch_debug_once: Optional[bool] = field(
+        default=None,
+        metadata={"help": "When enabled, print only the first GAP GRPO branch debug snapshot."},
+    )
+    gap_grpo_branch_debug_max_examples: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum number of batch examples included in each GAP GRPO branch debug snapshot."},
+    )
+    gap_grpo_branch_debug_max_branches: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum number of sampled branches shown per example in each GAP GRPO debug snapshot."},
+    )
+    gap_grpo_branch_debug_max_chars: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum number of characters kept per decoded text in GAP GRPO branch debug snapshots."},
     )
 
     def __post_init__(self):

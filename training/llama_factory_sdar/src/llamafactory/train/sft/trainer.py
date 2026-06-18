@@ -17,6 +17,8 @@
 
 import json
 import os
+import sys
+import time
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -41,6 +43,14 @@ if TYPE_CHECKING:
 
 
 logger = logging.get_logger(__name__)
+
+
+def _gap_debug_markers_enabled() -> bool:
+    return os.getenv("SDAR_GAP_COARSE_MARKERS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _gap_is_rank0_process() -> bool:
+    return os.getenv("RANK", "0") == "0"
 
 
 class CustomSeq2SeqTrainer(Seq2SeqTrainer):
@@ -84,6 +94,8 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             self.compute_loss_func = dft_loss_func
 
         self._loss_metric_sums: dict[str, torch.Tensor] = {}
+        self._loss_metric_counts: dict[str, torch.Tensor] = {}
+        self._loss_metric_total_count = torch.zeros((), dtype=torch.float32, device=self.args.device)
         self._loss_metric_last_logged_step = 0
 
     @override
@@ -130,7 +142,31 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
 
     @override
     def compute_loss(self, model, inputs, *args, **kwargs):
+        if _gap_debug_markers_enabled() and _gap_is_rank0_process():
+            input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else None
+            labels = inputs.get("labels") if isinstance(inputs, dict) else None
+            keys = sorted(inputs.keys()) if isinstance(inputs, dict) else []
+            print(
+                "[GAP trainer coarse] "
+                f"step={self.state.global_step} entering_compute_loss "
+                f"keys={keys} "
+                f"input_shape={tuple(input_ids.shape) if torch.is_tensor(input_ids) else None} "
+                f"label_tokens={int((labels != IGNORE_INDEX).sum().item()) if torch.is_tensor(labels) else -1}",
+                file=sys.stderr,
+                flush=True,
+            )
+        loss_start = time.perf_counter()
         result = super().compute_loss(model, inputs, *args, **kwargs)
+        if _gap_debug_markers_enabled() and _gap_is_rank0_process():
+            loss_value = result[0] if isinstance(result, tuple) else result
+            print(
+                "[GAP trainer coarse] "
+                f"step={self.state.global_step} finished_compute_loss "
+                f"sec={time.perf_counter() - loss_start:.2f} "
+                f"loss={float(loss_value.detach().float().item()) if torch.is_tensor(loss_value) else loss_value}",
+                file=sys.stderr,
+                flush=True,
+            )
         self._accumulate_loss_metrics(model)
         return result
 
@@ -140,29 +176,64 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
         if not metrics:
             return
 
+        total_count = torch.ones((), dtype=torch.float32, device=self.args.device)
+        if self.args.gradient_accumulation_steps > 1:
+            total_count = total_count / self.args.gradient_accumulation_steps
+        self._loss_metric_total_count = self._loss_metric_total_count.to(total_count.device) + total_count
+
         for name, value in metrics.items():
             if not torch.is_tensor(value):
                 value = torch.tensor(value, device=self.args.device)
 
             metric_value = value.detach().float().clone()
+            metric_count = torch.ones((), dtype=torch.float32, device=metric_value.device)
             if self.args.gradient_accumulation_steps > 1:
                 metric_value = metric_value / self.args.gradient_accumulation_steps
+                metric_count = metric_count / self.args.gradient_accumulation_steps
+
+            if metric_value.numel() != 1:
+                metric_value = metric_value.mean()
 
             if name in self._loss_metric_sums:
                 self._loss_metric_sums[name] += metric_value
+                self._loss_metric_counts[name] += metric_count
             else:
                 self._loss_metric_sums[name] = metric_value
+                self._loss_metric_counts[name] = metric_count
+
+    def _gather_loss_metric_names(self) -> list[str]:
+        local_names = sorted(self._loss_metric_sums)
+        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+            return local_names
+
+        gathered_names = [None for _ in range(torch.distributed.get_world_size())]
+        torch.distributed.all_gather_object(gathered_names, local_names)
+        return sorted({name for names in gathered_names for name in (names or [])})
 
     @override
     def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
-        if "loss" in logs and self._loss_metric_sums:
+        if "loss" in logs:
             steps_since_last_log = self.state.global_step - self._loss_metric_last_logged_step
             if steps_since_last_log > 0:
-                for name, value in self._loss_metric_sums.items():
-                    metric_scalar = self._nested_gather(value).mean().item()
-                    logs[name] = round(metric_scalar / steps_since_last_log, 4)
+                gathered_total_count = self._nested_gather(self._loss_metric_total_count).sum().clamp_min(1.0)
+                for name in self._gather_loss_metric_names():
+                    value = self._loss_metric_sums.get(name)
+                    count = self._loss_metric_counts.get(name)
+                    if value is None:
+                        value = torch.zeros((), dtype=torch.float32, device=self.args.device)
+                    if count is None:
+                        count = torch.zeros((), dtype=torch.float32, device=self.args.device)
+
+                    gathered_value = self._nested_gather(value).sum()
+                    if name == "grpo_skipped_long_batch":
+                        gathered_count = gathered_total_count
+                    else:
+                        gathered_count = self._nested_gather(count).sum().clamp_min(1.0)
+                    logs[name] = round((gathered_value / gathered_count).item(), 4)
 
             self._loss_metric_sums.clear()
+            self._loss_metric_counts.clear()
+            self._loss_metric_total_count = torch.zeros((), dtype=torch.float32, device=self.args.device)
             self._loss_metric_last_logged_step = self.state.global_step
 
         super().log(logs, start_time)

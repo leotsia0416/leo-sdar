@@ -1,6 +1,7 @@
 import json
 import math
 import os
+from pathlib import Path
 from typing import List, Optional
 
 import torch
@@ -37,6 +38,96 @@ def _env_int(name: str, default: int = 0) -> int:
         return int(raw.strip())
     except Exception:
         return default
+
+
+def _env_float(name: str, default: float = 0.0) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw.strip())
+    except Exception:
+        return default
+
+
+def _normalize_remask_policy(policy: Optional[str]) -> str:
+    policy = (policy or 'gap_head').strip().lower().replace('-', '_')
+    aliases = {
+        'sdar': 'none',
+        'no_remask': 'none',
+        'disabled': 'none',
+        'head': 'gap_head',
+        'trained': 'gap_head',
+        'trained_head': 'gap_head',
+        'random': 'uniform',
+        'conf': 'low_confidence',
+        'confidence': 'low_confidence',
+        'low_conf': 'low_confidence',
+        'budget_conf': 'budget_confidence',
+        'budget_confidence': 'budget_confidence',
+        'budget_low_confidence': 'budget_confidence',
+    }
+    return aliases.get(policy, policy)
+
+
+def _remask_budget_limit(
+    candidate_count: int,
+    max_remask_candidates: int,
+    remask_budget_ratio: float,
+) -> int:
+    candidate_count = max(0, int(candidate_count))
+    if candidate_count <= 0:
+        return 0
+    max_remask_candidates = max(1, int(max_remask_candidates))
+    remask_budget_ratio = max(0.0, float(remask_budget_ratio))
+    if remask_budget_ratio > 0.0:
+        ratio_limit = int(math.ceil(candidate_count * min(remask_budget_ratio, 1.0)))
+        return min(candidate_count, max(1, ratio_limit), max_remask_candidates)
+    return min(candidate_count, max_remask_candidates)
+
+
+def _resolve_remask_score_backend(model) -> str:
+    backend = os.getenv('SDAR_REMASK_SCORE_BACKEND', 'auto').strip().lower() or 'auto'
+    has_remask_head = hasattr(model, 'gap_remask_head') and _checkpoint_has_gap_remask_head(model)
+    if backend == 'disabled':
+        return 'disabled'
+    if backend == 'head':
+        return 'head' if has_remask_head else 'disabled'
+    if backend == 'confidence':
+        return 'confidence'
+    if backend == 'auto':
+        return 'head' if has_remask_head else 'confidence'
+    return 'head' if has_remask_head else 'confidence'
+
+
+def _checkpoint_has_gap_remask_head(model) -> bool:
+    cached = getattr(model, '_gap_remask_head_checkpoint_present', None)
+    if cached is not None:
+        return bool(cached)
+
+    model_path = Path(str(getattr(model.config, '_name_or_path', '') or '')).expanduser()
+    present = False
+    try:
+        index_path = model_path / 'model.safetensors.index.json'
+        if index_path.is_file():
+            with open(index_path, 'r', encoding='utf-8') as f:
+                weight_map = json.load(f).get('weight_map', {})
+            present = any(key.startswith('gap_remask_head.') for key in weight_map)
+        else:
+            single_path = model_path / 'model.safetensors'
+            if single_path.is_file():
+                try:
+                    from safetensors import safe_open
+
+                    with safe_open(str(single_path), framework='pt') as f:
+                        present = any(key.startswith('gap_remask_head.') for key in f.keys())
+                except Exception:
+                    present = False
+    except Exception:
+        present = False
+
+    setattr(model, '_gap_remask_head_checkpoint_present', present)
+    return present
 
 
 def _collect_trace_token_snapshots(
@@ -265,10 +356,14 @@ def _select_window_remask_tokens(
     remask_threshold,
     mask_id,
     block_length,
+    max_remask_candidates=1,
+    remask_policy='gap_head',
+    remask_budget_ratio=0.0,
     denoise_peek_latest_blocks=0,
     denoise_full_visible_context=False,
 ):
     batch_size = window_inputs.shape[0]
+    remask_policy = _normalize_remask_policy(remask_policy)
     remask_mask = torch.zeros_like(candidate_mask)
     best_scores = torch.full(
         (batch_size,),
@@ -278,6 +373,25 @@ def _select_window_remask_tokens(
     )
     candidate_counts = candidate_mask.sum(dim=1, dtype=torch.long)
     if not candidate_mask.any():
+        return remask_mask, best_scores, candidate_counts
+
+    if remask_policy == 'none':
+        return remask_mask, best_scores, candidate_counts
+    if remask_policy == 'uniform':
+        random_scores = torch.rand(candidate_mask.shape, device=window_inputs.device)
+        random_scores = random_scores.masked_fill(~candidate_mask, float('-inf'))
+        best_scores = random_scores.max(dim=1).values
+        for row_idx in range(batch_size):
+            row_candidates = candidate_mask[row_idx].nonzero(as_tuple=False).squeeze(-1)
+            limit = _remask_budget_limit(
+                candidate_count=int(row_candidates.numel()),
+                max_remask_candidates=max_remask_candidates,
+                remask_budget_ratio=remask_budget_ratio,
+            )
+            if limit <= 0:
+                continue
+            order = torch.randperm(row_candidates.numel(), device=window_inputs.device)[:limit]
+            remask_mask[row_idx, row_candidates[order]] = True
         return remask_mask, best_scores, candidate_counts
 
     current_attention_mask = window_attention_mask
@@ -294,6 +408,7 @@ def _select_window_remask_tokens(
             peek_latest_blocks=denoise_peek_latest_blocks,
         )
 
+    score_backend = _resolve_remask_score_backend(model)
     outputs = model(
         window_inputs,
         attention_mask=current_attention_mask,
@@ -303,11 +418,58 @@ def _select_window_remask_tokens(
         store_kv=False,
         output_hidden_states=True,
     )
-    hidden_states = outputs.hidden_states[-1]
-    remask_probs = torch.sigmoid(model.gap_remask_head(hidden_states).squeeze(-1))
-    candidate_scores = remask_probs.masked_fill(~candidate_mask, float('-inf'))
+    if remask_policy == 'gap_head' and score_backend == 'head':
+        hidden_states = outputs.hidden_states[-1]
+        remask_scores = torch.sigmoid(model.gap_remask_head(hidden_states, outputs.logits.float()))
+    else:
+        logits = outputs.logits.float()
+        token_probs = logits.softmax(dim=-1)
+        if remask_policy == 'margin':
+            top2 = torch.topk(token_probs, k=2, dim=-1).values
+            remask_scores = 1.0 - (top2[..., 0] - top2[..., 1])
+        else:
+            remask_scores = 1.0 - token_probs.max(dim=-1).values
+
+    candidate_scores = remask_scores.masked_fill(~candidate_mask, float('-inf'))
     best_scores = candidate_scores.max(dim=1).values
-    remask_mask = candidate_mask & remask_probs.ge(remask_threshold)
+    remask_mask = torch.zeros_like(candidate_mask)
+    if remask_policy == 'budget_confidence':
+        for row_idx in range(batch_size):
+            row_candidates = candidate_mask[row_idx].nonzero(as_tuple=False).squeeze(-1)
+            limit = _remask_budget_limit(
+                candidate_count=int(row_candidates.numel()),
+                max_remask_candidates=max_remask_candidates,
+                remask_budget_ratio=remask_budget_ratio,
+            )
+            if limit <= 0:
+                continue
+            row_scores = remask_scores[row_idx, row_candidates]
+            topk = torch.topk(row_scores, k=limit, sorted=False).indices
+            remask_mask[row_idx, row_candidates[topk]] = True
+        return remask_mask, best_scores, candidate_counts
+
+    if remask_policy not in {'gap_head', 'low_confidence', 'margin'}:
+        raise ValueError(f'Unsupported remask policy: {remask_policy}')
+
+    eligible_mask = candidate_mask & remask_scores.ge(remask_threshold)
+    if eligible_mask.any():
+        for row_idx in range(batch_size):
+            row_indices = eligible_mask[row_idx].nonzero(as_tuple=False).squeeze(-1)
+            if row_indices.numel() <= 0:
+                continue
+            topk_limit = _remask_budget_limit(
+                candidate_count=int(row_indices.numel()),
+                max_remask_candidates=max_remask_candidates,
+                remask_budget_ratio=remask_budget_ratio,
+            )
+            if topk_limit <= 0:
+                continue
+            row_scores = remask_scores[row_idx, row_indices]
+            if row_indices.numel() <= topk_limit:
+                remask_mask[row_idx, row_indices] = True
+                continue
+            topk = torch.topk(row_scores, k=topk_limit, sorted=False).indices
+            remask_mask[row_idx, row_indices[topk]] = True
     return remask_mask, best_scores, candidate_counts
 
 
@@ -381,6 +543,10 @@ def block_diffusion_gap_generate(
     remask_start_ratio=0.0,
     remask_interval_blocks=1,
     remask_window_blocks=3,
+    max_remask_candidates=1,
+    remask_policy=None,
+    remask_budget_ratio=0.0,
+    max_remask_steps_per_example=0,
     remask_start_tokens=None,
     remask_prefix_guard_tokens=None,
     remask_tail_guard_blocks=0,
@@ -399,9 +565,33 @@ def block_diffusion_gap_generate(
     prefill_blocks = prompt_length // block_length
     prefill_length = prefill_blocks * block_length
     prefix_cache = DynamicCache()
-    gap_enabled = bool(getattr(model.config, 'gap_enable', False)) and hasattr(model, 'gap_remask_head')
     remask_window_blocks = max(1, int(remask_window_blocks))
     remask_interval_blocks = max(1, int(remask_interval_blocks))
+    max_remask_candidates = max(1, int(max_remask_candidates))
+    remask_policy = _normalize_remask_policy(
+        os.getenv('SDAR_REMASK_POLICY', remask_policy or 'gap_head')
+    )
+    remask_budget_ratio = max(
+        0.0,
+        float(os.getenv('SDAR_REMASK_BUDGET_RATIO', str(remask_budget_ratio))),
+    )
+    max_remask_steps_per_example = max(
+        0,
+        int(
+            os.getenv(
+                'SDAR_MAX_REMASK_STEPS_PER_EXAMPLE',
+                str(max_remask_steps_per_example),
+            )
+        ),
+    )
+    remask_score_backend = _resolve_remask_score_backend(model)
+    if remask_policy == 'gap_head':
+        gap_enabled = (
+            bool(getattr(model.config, 'gap_enable', False))
+            and remask_score_backend != 'disabled'
+        )
+    else:
+        gap_enabled = remask_policy != 'none'
     remask_start_tokens = (
         None if remask_start_tokens is None else max(0, int(remask_start_tokens))
     )
@@ -413,7 +603,7 @@ def block_diffusion_gap_generate(
     strict_prefix_identical = bool(strict_prefix_identical)
     denoise_peek_latest_blocks = max(0, int(denoise_peek_latest_blocks))
     denoise_full_visible_context = bool(denoise_full_visible_context)
-    remask_disabled = (not gap_enabled) or remask_threshold >= 1.0
+    remask_disabled = remask_policy == 'none' or (not gap_enabled) or remask_threshold >= 1.0
     if remask_disabled:
         gap_enabled = False
         # No remask means no future rollback, so we can commit every finished block immediately.
@@ -539,6 +729,12 @@ def block_diffusion_gap_generate(
                     'strict_prefix_identical': bool(strict_prefix_identical),
                     'denoise_peek_latest_blocks': int(denoise_peek_latest_blocks),
                     'denoise_full_visible_context': bool(denoise_full_visible_context),
+                    'remask_score_backend': remask_score_backend,
+                    'remask_policy': remask_policy,
+                    'remask_budget_ratio': float(remask_budget_ratio),
+                    'max_remask_steps_per_example': int(max_remask_steps_per_example),
+                    'remask_steps_used': int(steps_with_remask[row_idx].item()),
+                    'remask_budget_exhausted': False,
                     'effective_window_blocks': int(effective_window_blocks),
                     'cache_rebuilt': bool(cache_rebuilt),
                     'remask_progress': None,
@@ -548,6 +744,9 @@ def block_diffusion_gap_generate(
                     'best_score': None,
                     'score_margin': None,
                     'remask_threshold': float(remask_threshold),
+                    'max_remask_candidates': int(max_remask_candidates),
+                    'remask_policy': remask_policy,
+                    'remask_budget_ratio': float(remask_budget_ratio),
                     'candidate_positions': [],
                     'remasked_positions': [],
                     'triggered': False,
@@ -582,7 +781,11 @@ def block_diffusion_gap_generate(
                 )
                 stop_finished = _match_stop_sequences(generated_prefix, stopping_criteria_sequences)
             global_positions = torch.arange(window_token_start, window_token_end, device=x.device).unsqueeze(0)
-            active_rows = ~(finished | stop_finished)
+            if max_remask_steps_per_example > 0:
+                budget_exhausted = steps_with_remask.ge(max_remask_steps_per_example)
+            else:
+                budget_exhausted = torch.zeros_like(finished)
+            active_rows = ~(finished | stop_finished | budget_exhausted)
             candidate_mask = (
                 global_positions.ge(prompt_length + remask_prefix_guard_tokens)
                 & window_inputs.ne(mask_id)
@@ -601,12 +804,20 @@ def block_diffusion_gap_generate(
                 remask_threshold=remask_threshold,
                 mask_id=mask_id,
                 block_length=block_length,
+                max_remask_candidates=max_remask_candidates,
+                remask_policy=remask_policy,
+                remask_budget_ratio=remask_budget_ratio,
                 denoise_peek_latest_blocks=denoise_peek_latest_blocks,
                 denoise_full_visible_context=denoise_full_visible_context,
             )
             remask_counts = remask_mask.sum(dim=1)
             if trace_records_by_row is not None:
                 for row_idx in range(batch_size):
+                    record = trace_records_by_row.get(row_idx)
+                    if record is None:
+                        continue
+                    record['remask_steps_used'] = int(steps_with_remask[row_idx].item())
+                    record['remask_budget_exhausted'] = bool(budget_exhausted[row_idx].item())
                     if not bool(active_rows[row_idx].item()):
                         continue
                     best_score_value = None
@@ -614,9 +825,6 @@ def block_diffusion_gap_generate(
                     if torch.isfinite(best_scores[row_idx]):
                         best_score_value = float(best_scores[row_idx].item())
                         score_margin = best_score_value - float(remask_threshold)
-                    record = trace_records_by_row.get(row_idx)
-                    if record is None:
-                        continue
                     record['candidate_count'] = int(candidate_counts[row_idx].item())
                     record['best_score'] = best_score_value
                     record['score_margin'] = score_margin
@@ -709,6 +917,15 @@ def block_diffusion_gap_generate(
                     'strict_prefix_identical': strict_prefix_identical,
                     'denoise_peek_latest_blocks': denoise_peek_latest_blocks,
                     'denoise_full_visible_context': denoise_full_visible_context,
+                    'remask_score_backend': remask_score_backend,
+                    'remask_policy': remask_policy,
+                    'remask_budget_ratio': remask_budget_ratio,
+                    'max_remask_steps_per_example': max_remask_steps_per_example,
+                    'remask_budget_exhausted': (
+                        bool(steps_with_remask[row_idx].item() >= max_remask_steps_per_example)
+                        if max_remask_steps_per_example > 0
+                        else False
+                    ),
                 }
                 f.write(json.dumps(record, ensure_ascii=False) + '\n')
     if event_trace_path and event_trace_records:
@@ -933,6 +1150,22 @@ class SDARGapwithChatTemplate(BD3withChatTemplate):
                     remask_window_blocks=generation_kwargs.get(
                         'remask_window_blocks',
                         getattr(self.model.config, 'gap_remask_window_blocks', 5),
+                    ),
+                    max_remask_candidates=generation_kwargs.get(
+                        'max_remask_candidates',
+                        getattr(self.model.config, 'gap_remask_adv_max_candidates', 1),
+                    ),
+                    remask_policy=generation_kwargs.get(
+                        'remask_policy',
+                        os.getenv('SDAR_REMASK_POLICY', 'gap_head'),
+                    ),
+                    remask_budget_ratio=generation_kwargs.get(
+                        'remask_budget_ratio',
+                        _env_float('SDAR_REMASK_BUDGET_RATIO', 0.0),
+                    ),
+                    max_remask_steps_per_example=generation_kwargs.get(
+                        'max_remask_steps_per_example',
+                        _env_int('SDAR_MAX_REMASK_STEPS_PER_EXAMPLE', 0),
                     ),
                     remask_start_tokens=generation_kwargs.get('remask_start_tokens', 192),
                     remask_prefix_guard_tokens=generation_kwargs.get(

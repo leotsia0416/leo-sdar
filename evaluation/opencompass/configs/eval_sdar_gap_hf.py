@@ -103,6 +103,17 @@ REMASK_WINDOW_BLOCKS = int(
         str(_config_default(MODEL_CONFIG, 'gap_remask_window_blocks', 5)),
     )
 )
+MAX_REMASK_CANDIDATES = int(
+    _os.environ.get(
+        'SDAR_MAX_REMASK_CANDIDATES',
+        str(_config_default(MODEL_CONFIG, 'gap_remask_adv_max_candidates', 1)),
+    )
+)
+REMASK_POLICY = _os.environ.get('SDAR_REMASK_POLICY', 'gap_head').strip().lower()
+REMASK_BUDGET_RATIO = float(_os.environ.get('SDAR_REMASK_BUDGET_RATIO', '0.0'))
+MAX_REMASK_STEPS_PER_EXAMPLE = int(
+    _os.environ.get('SDAR_MAX_REMASK_STEPS_PER_EXAMPLE', '0')
+)
 REMASK_START_TOKENS = int(_os.environ.get('SDAR_REMASK_START_TOKENS', '192'))
 REMASK_PREFIX_GUARD_TOKENS = int(
     _os.environ.get('SDAR_REMASK_PREFIX_GUARD_TOKENS', str(REMASK_START_TOKENS))
@@ -129,6 +140,10 @@ if REMASK_PREFIX_GUARD_TOKENS < 0:
     raise ValueError('SDAR_REMASK_PREFIX_GUARD_TOKENS must be non-negative.')
 if REMASK_TAIL_GUARD_BLOCKS < 0:
     raise ValueError('SDAR_REMASK_TAIL_GUARD_BLOCKS must be non-negative.')
+if REMASK_BUDGET_RATIO < 0.0:
+    raise ValueError('SDAR_REMASK_BUDGET_RATIO must be non-negative.')
+if MAX_REMASK_STEPS_PER_EXAMPLE < 0:
+    raise ValueError('SDAR_MAX_REMASK_STEPS_PER_EXAMPLE must be non-negative.')
 
 torch_dtype = {
     'float16': 'torch.float16',
@@ -188,6 +203,9 @@ model_abbr = (
     f'-rs{_format_threshold(REMASK_START_RATIO)}'
     f'-ri{REMASK_INTERVAL_BLOCKS}'
     f'-rw{REMASK_WINDOW_BLOCKS}'
+    f'-rp{REMASK_POLICY}'
+    f'-rb{_format_threshold(REMASK_BUDGET_RATIO)}'
+    f'-rstep{MAX_REMASK_STEPS_PER_EXAMPLE}'
     f'-rstk{REMASK_START_TOKENS}'
     f'-pg{REMASK_PREFIX_GUARD_TOKENS}'
     f'-tg{REMASK_TAIL_GUARD_BLOCKS}'
@@ -213,6 +231,10 @@ models = [
             remask_start_ratio=REMASK_START_RATIO,
             remask_interval_blocks=REMASK_INTERVAL_BLOCKS,
             remask_window_blocks=REMASK_WINDOW_BLOCKS,
+            max_remask_candidates=MAX_REMASK_CANDIDATES,
+            remask_policy=REMASK_POLICY,
+            remask_budget_ratio=REMASK_BUDGET_RATIO,
+            max_remask_steps_per_example=MAX_REMASK_STEPS_PER_EXAMPLE,
             remask_start_tokens=REMASK_START_TOKENS,
             remask_prefix_guard_tokens=REMASK_PREFIX_GUARD_TOKENS,
             remask_tail_guard_blocks=REMASK_TAIL_GUARD_BLOCKS,

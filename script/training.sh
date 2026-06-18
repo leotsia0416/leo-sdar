@@ -1,10 +1,11 @@
 #!/bin/bash
 #SBATCH -A MST114566
 #SBATCH -J SDAR_train
-#SBATCH -p normal2
-#SBATCH --nodes=1
-#SBATCH --gres=gpu:2
-#SBATCH --cpus-per-task=12
+#SBATCH -p 16gpus
+#SBATCH --nodes=2
+#SBATCH --ntasks-per-node=1
+#SBATCH --gres=gpu:H200:8
+#SBATCH --cpus-per-task=56
 #SBATCH --time=24:00:00
 #SBATCH -o /work/leotsia0416/projects/SDAR/logs/train_%j.out
 #SBATCH -e /work/leotsia0416/projects/SDAR/logs/train_%j.err
@@ -13,33 +14,70 @@
 
 set -euo pipefail
 
-REPO_ROOT="/work/leotsia0416/projects/SDAR"
-DEFAULT_TRAIN_ENV_PREFIX="/home/leotsia0416/.conda/envs/sdar"
-TRAIN_ENV_PREFIX="${TRAIN_ENV_PREFIX:-${DEFAULT_TRAIN_ENV_PREFIX}}"
-VENDOR_PYTHONPATH="${VENDOR_PYTHONPATH:-/work/leotsia0416/projects/SDAR/vendor}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "${SLURM_SUBMIT_DIR}/script/training.sh" ]]; then
+    REPO_ROOT="$(cd "${SLURM_SUBMIT_DIR}" && pwd)"
+    SCRIPT_DIR="${REPO_ROOT}/script"
+elif [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    JOB_COMMAND="$(scontrol show job "${SLURM_JOB_ID}" 2>/dev/null | sed -n 's/.* Command=\([^ ]*\).*/\1/p' | head -n 1)"
+    if [[ -n "${JOB_COMMAND}" && -f "${JOB_COMMAND}" ]]; then
+        SCRIPT_DIR="$(cd "$(dirname "${JOB_COMMAND}")" && pwd)"
+        REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+    else
+        REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+    fi
+else
+    REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
+DEFAULT_TRAIN_ENV_PREFIX="${REPO_ROOT}/.venv"
+FALLBACK_TRAIN_ENV_PREFIX="/home/leotsia0416/.conda/envs/sdar"
+if [[ -x "${DEFAULT_TRAIN_ENV_PREFIX}/bin/python" ]]; then
+    TRAIN_ENV_PREFIX="${DEFAULT_TRAIN_ENV_PREFIX}"
+elif [[ -n "${TRAIN_ENV_PREFIX:-}" && -x "${TRAIN_ENV_PREFIX}/bin/python" ]]; then
+    :
+elif [[ -x "${FALLBACK_TRAIN_ENV_PREFIX}/bin/python" ]]; then
+    TRAIN_ENV_PREFIX="${FALLBACK_TRAIN_ENV_PREFIX}"
+else
+    TRAIN_ENV_PREFIX="${DEFAULT_TRAIN_ENV_PREFIX}"
+fi
+VENDOR_PYTHONPATH="${VENDOR_PYTHONPATH:-${REPO_ROOT}/vendor}"
 TRAIN_HF_HOME="${TRAIN_HF_HOME:-${REPO_ROOT}/Models/hf}"
 HF_HOME="${TRAIN_HF_HOME}"
 HF_MODULES_CACHE="${HF_HOME}/modules"
 export HF_HOME HF_MODULES_CACHE
-export SDAR_GAP_REMASK_THRESHOLD_SCHEDULE="${SDAR_GAP_REMASK_THRESHOLD_SCHEDULE:-0.00:0.30,0.30:0.50,0.70:0.65}"
-export SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE="${SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE:-0.00:0.08,0.33:0.02,0.67:0.0}"
-export SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE="${SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE:-0.00:0.25,0.33:0.35,0.67:0.4}"
 unset TRANSFORMERS_CACHE
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ ! -f "${SCRIPT_DIR}/config/training.yaml" ]]; then
+DEFAULT_CONFIG_FILE="${SCRIPT_DIR}/config/training.yaml"
+if [[ -n "${TRAIN_CONFIG_FILE:-}" ]]; then
+    CONFIG_FILE="${TRAIN_CONFIG_FILE}"
+elif [[ -f "${DEFAULT_CONFIG_FILE}" ]]; then
+    CONFIG_FILE="${DEFAULT_CONFIG_FILE}"
+else
     if [[ -f "${REPO_ROOT}/script/config/training.yaml" ]]; then
         SCRIPT_DIR="${REPO_ROOT}/script"
     elif [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "${SLURM_SUBMIT_DIR}/script/config/training.yaml" ]]; then
         SCRIPT_DIR="${SLURM_SUBMIT_DIR}/script"
+    elif latest_defaults="$(find "${REPO_ROOT}/runs/train" -name training_defaults.yaml -print 2>/dev/null | sort | tail -n 1)" && [[ -n "${latest_defaults}" ]]; then
+        mkdir -p "${REPO_ROOT}/script/config"
+        cp "${latest_defaults}" "${REPO_ROOT}/script/config/training.yaml"
+        SCRIPT_DIR="${REPO_ROOT}/script"
+        echo "Bootstraped missing training config from ${latest_defaults}" >&2
     else
         echo "Cannot locate training config from SCRIPT_DIR=${SCRIPT_DIR} or SLURM_SUBMIT_DIR=${SLURM_SUBMIT_DIR:-}" >&2
         exit 1
     fi
 fi
-CONFIG_FILE="${SCRIPT_DIR}/config/training.yaml"
-TMP_CONFIG_FILE="$(mktemp --suffix=.yaml)"
-trap 'rm -f "${TMP_CONFIG_FILE}"' EXIT
+CONFIG_FILE="${CONFIG_FILE:-${SCRIPT_DIR}/config/training.yaml}"
 job_id="${SLURM_JOB_ID:-local}"
+TMP_CONFIG_DIR="${REPO_ROOT}/logs/.tmp"
+mkdir -p "${TMP_CONFIG_DIR}"
+TMP_CONFIG_FILE="${TMP_CONFIG_DIR}/training_${job_id}_$$.yaml"
+trap 'rm -f "${TMP_CONFIG_FILE}"' EXIT
+
+expand_job_template() {
+    local value="${1:-}"
+    value="${value//%j/${job_id}}"
+    printf '%s' "${value}"
+}
 
 yaml_get() {
     local key="$1"
@@ -109,12 +147,15 @@ validate_hf_model_dir() {
 TRAIN_HEAD_ONLY="$(normalize_bool "${TRAIN_HEAD_ONLY:-false}")"
 HEAD_ONLY_TRAINABLE_MODULES="${HEAD_ONLY_TRAINABLE_MODULES:-gap_remask_head}"
 TRAIN_PROFILE="${TRAIN_PROFILE:-hard_math}"
-HARD_MATH_RAW_DATASET_NAME="${HARD_MATH_RAW_DATASET_NAME:-math_train_hard_local}"
-HARD_MATH_DATASET_NAME="${HARD_MATH_DATASET_NAME:-math_train_hard_boxed_prompt_local}"
-BASE_MODEL_PATH="${REPO_ROOT}/Models/SDAR-1.7B-Chat-"
+HARD_MATH_RAW_DATASET_NAME="${HARD_MATH_RAW_DATASET_NAME:-competition_math_train_7500}"
+HARD_MATH_DATASET_NAME="${HARD_MATH_DATASET_NAME:-competition_math_train_7500}"
+BASE_MODEL_PATH="${REPO_ROOT}/training/model/SDAR-1.7B-Chat"
+if [[ ! -d "${BASE_MODEL_PATH}" && -d "${REPO_ROOT}/Models/SDAR-1.7B-Chat-" ]]; then
+    BASE_MODEL_PATH="${REPO_ROOT}/Models/SDAR-1.7B-Chat-"
+fi
 ORCA_MATH_DATASET_NAME="${ORCA_MATH_DATASET_NAME:-orca_math_200k_local}"
-HARD_MATH_SOURCE_PATH="${HARD_MATH_SOURCE_PATH:-${REPO_ROOT}/training/llama_factory_sdar/data/${HARD_MATH_RAW_DATASET_NAME}.jsonl}"
-HARD_MATH_OUTPUT_PATH="${HARD_MATH_OUTPUT_PATH:-${REPO_ROOT}/training/llama_factory_sdar/data/${HARD_MATH_DATASET_NAME}.jsonl}"
+HARD_MATH_SOURCE_PATH="${HARD_MATH_SOURCE_PATH:-${REPO_ROOT}/training/local_data/competition_math_train_7500.jsonl}"
+HARD_MATH_OUTPUT_PATH="${HARD_MATH_OUTPUT_PATH:-${REPO_ROOT}/training/local_data/competition_math_train_7500.jsonl}"
 HARD_MATH_REBUILD="$(normalize_bool "${HARD_MATH_REBUILD:-false}")"
 FORMAT_ALIGN_DATASET_NAME="${FORMAT_ALIGN_DATASET_NAME:-gsm8k_boxed_format_align}"
 FORMAT_ALIGN_SOURCE_PATH="${FORMAT_ALIGN_SOURCE_PATH:-/work/leotsia0416/datasets/gsm8k/train.jsonl}"
@@ -159,6 +200,8 @@ TRAIN_INTERLEAVE_PROBS="${TRAIN_INTERLEAVE_PROBS:-$(yaml_get_optional interleave
 CONFIG_TRAIN_TOKENIZED_PATH="$(yaml_get_optional tokenized_path)"
 TRAIN_TOKENIZED_PATH="${TRAIN_TOKENIZED_PATH:-${CONFIG_TRAIN_TOKENIZED_PATH}}"
 DEFAULT_TRAIN_TOKENIZED_PATH="${TRAIN_TOKENIZED_PATH}"
+TRAIN_DATASET_DIR="${TRAIN_DATASET_DIR:-$(yaml_get_optional dataset_dir)}"
+TRAIN_DATASET_DIR="${TRAIN_DATASET_DIR:-${REPO_ROOT}/training/local_data}"
 TRAIN_NEAT_PACKING="${TRAIN_NEAT_PACKING:-$(yaml_get neat_packing)}"
 TRAIN_GAP_TRAINING_MODE="${TRAIN_GAP_TRAINING_MODE:-$(yaml_get gap_training_mode)}"
 TRAIN_GAP_ROLLOUT_STEPS="${TRAIN_GAP_ROLLOUT_STEPS:-$(yaml_get gap_rollout_steps)}"
@@ -168,6 +211,7 @@ TRAIN_ROLLOUT_SCOPE="${TRAIN_ROLLOUT_SCOPE:-$(yaml_get gap_rollout_scope)}"
 TRAIN_GAP_REVEAL_RATIO="${TRAIN_GAP_REVEAL_RATIO:-$(yaml_get gap_reveal_ratio)}"
 TRAIN_GAP_MIN_REVEAL_TOKENS="${TRAIN_GAP_MIN_REVEAL_TOKENS:-$(yaml_get gap_min_reveal_tokens)}"
 TRAIN_GAP_REMASK_THRESHOLD="${TRAIN_GAP_REMASK_THRESHOLD:-$(yaml_get gap_remask_threshold)}"
+TRAIN_GAP_REMASK_SUPERVISION="${TRAIN_GAP_REMASK_SUPERVISION:-$(yaml_get_optional gap_remask_supervision)}"
 TRAIN_GAP_REMASK_LOSS_WEIGHT="${TRAIN_GAP_REMASK_LOSS_WEIGHT:-$(yaml_get gap_remask_loss_weight)}"
 TRAIN_GAP_GLOBAL_LOSS_WEIGHT="${TRAIN_GAP_GLOBAL_LOSS_WEIGHT:-$(yaml_get gap_global_loss_weight)}"
 TRAIN_GAP_DIFFUSION_LOSS_WEIGHT="${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT:-$(yaml_get gap_diffusion_loss_weight)}"
@@ -177,11 +221,17 @@ TRAIN_GAP_GRPO_NUM_SAMPLES="${TRAIN_GAP_GRPO_NUM_SAMPLES:-$(yaml_get gap_grpo_nu
 TRAIN_GAP_GRPO_NUM_PARENTS="${TRAIN_GAP_GRPO_NUM_PARENTS:-$(yaml_get_optional gap_grpo_num_parents)}"
 TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS="${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS:-$(yaml_get gap_grpo_min_visible_blocks)}"
 TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS="${TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS:-$(yaml_get gap_grpo_candidate_window_blocks)}"
+TRAIN_GAP_GRPO_ACTION_GRANULARITY="${TRAIN_GAP_GRPO_ACTION_GRANULARITY:-$(yaml_get_optional gap_grpo_action_granularity)}"
+TRAIN_GAP_GRPO_FIXED_VISIBLE_BLOCKS="${TRAIN_GAP_GRPO_FIXED_VISIBLE_BLOCKS:-$(yaml_get_optional gap_grpo_fixed_visible_blocks)}"
 TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS="${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS:-$(yaml_get gap_grpo_diverse_rollbacks)}"
 TRAIN_GAP_GRPO_CLIP_EPS="${TRAIN_GAP_GRPO_CLIP_EPS:-$(yaml_get gap_grpo_clip_eps)}"
 TRAIN_GAP_GRPO_ENTROPY_COEF="${TRAIN_GAP_GRPO_ENTROPY_COEF:-$(yaml_get gap_grpo_entropy_coef)}"
 TRAIN_GAP_GRPO_REMASK_PENALTY="${TRAIN_GAP_GRPO_REMASK_PENALTY:-$(yaml_get gap_grpo_remask_penalty)}"
 TRAIN_GAP_GRPO_ADVANTAGE_EPS="${TRAIN_GAP_GRPO_ADVANTAGE_EPS:-$(yaml_get gap_grpo_advantage_eps)}"
+TRAIN_GAP_GRPO_VALUE_LOSS_WEIGHT="${TRAIN_GAP_GRPO_VALUE_LOSS_WEIGHT:-$(yaml_get_optional gap_grpo_value_loss_weight)}"
+TRAIN_GAP_GRPO_VALUE_BASELINE_WEIGHT="${TRAIN_GAP_GRPO_VALUE_BASELINE_WEIGHT:-$(yaml_get_optional gap_grpo_value_baseline_weight)}"
+TRAIN_GAP_GRPO_USE_BASELINE_BRANCH="${TRAIN_GAP_GRPO_USE_BASELINE_BRANCH:-$(yaml_get_optional gap_grpo_use_baseline_branch)}"
+TRAIN_GAP_GRPO_USE_BASELINE_BRANCH="${TRAIN_GAP_GRPO_USE_BASELINE_BRANCH:-true}"
 TRAIN_GAP_GRPO_SAMPLE_PROB_EPS="${TRAIN_GAP_GRPO_SAMPLE_PROB_EPS:-$(yaml_get gap_grpo_sample_prob_eps)}"
 TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT="${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT:-$(yaml_get gap_grpo_dense_reward_weight)}"
 TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT="${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT:-$(yaml_get gap_grpo_terminal_reward_weight)}"
@@ -198,6 +248,21 @@ TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE="${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE:-$(yaml
 TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE="${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE:-$(yaml_get gap_grpo_initial_rollout_temperature)}"
 TRAIN_GAP_GRPO_ROLLOUT_TOP_K="${TRAIN_GAP_GRPO_ROLLOUT_TOP_K:-$(yaml_get gap_grpo_rollout_top_k)}"
 TRAIN_GAP_GRPO_ROLLOUT_TOP_P="${TRAIN_GAP_GRPO_ROLLOUT_TOP_P:-$(yaml_get gap_grpo_rollout_top_p)}"
+TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_STRATEGY="${TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_STRATEGY:-$(yaml_get_optional gap_grpo_terminal_rollout_strategy)}"
+TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_SCOPE="${TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_SCOPE:-$(yaml_get_optional gap_grpo_terminal_rollout_scope)}"
+TRAIN_GAP_GRPO_KL_COEF="${TRAIN_GAP_GRPO_KL_COEF:-$(yaml_get_optional gap_grpo_kl_coef)}"
+TRAIN_GAP_GRPO_REF_MODEL_PATH="${TRAIN_GAP_GRPO_REF_MODEL_PATH:-$(yaml_get_optional gap_grpo_ref_model_path)}"
+TRAIN_GAP_GRPO_SFT_CE_WEIGHT="${TRAIN_GAP_GRPO_SFT_CE_WEIGHT:-$(yaml_get_optional gap_grpo_sft_ce_weight)}"
+TRAIN_GAP_GRPO_BRANCH_DEBUG_INTERVAL="${TRAIN_GAP_GRPO_BRANCH_DEBUG_INTERVAL:-$(yaml_get_optional gap_grpo_branch_debug_interval)}"
+TRAIN_GAP_GRPO_BRANCH_DEBUG_ONCE="${TRAIN_GAP_GRPO_BRANCH_DEBUG_ONCE:-$(yaml_get_optional gap_grpo_branch_debug_once)}"
+TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_EXAMPLES="${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_EXAMPLES:-$(yaml_get_optional gap_grpo_branch_debug_max_examples)}"
+TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_BRANCHES="${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_BRANCHES:-$(yaml_get_optional gap_grpo_branch_debug_max_branches)}"
+TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_CHARS="${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_CHARS:-$(yaml_get_optional gap_grpo_branch_debug_max_chars)}"
+TRAIN_GAP_ROLLBACK_MAX_BLOCKS="${TRAIN_GAP_ROLLBACK_MAX_BLOCKS:-$(yaml_get_optional gap_rollback_max_blocks)}"
+TRAIN_GAP_ROLLBACK_AGE_THRESHOLD_SLOPE="${TRAIN_GAP_ROLLBACK_AGE_THRESHOLD_SLOPE:-$(yaml_get_optional gap_rollback_age_threshold_slope)}"
+TRAIN_GAP_ROLLBACK_TOKEN_COST="${TRAIN_GAP_ROLLBACK_TOKEN_COST:-$(yaml_get_optional gap_rollback_token_cost)}"
+TRAIN_GAP_ROLLBACK_DEPTH_COST="${TRAIN_GAP_ROLLBACK_DEPTH_COST:-$(yaml_get_optional gap_rollback_depth_cost)}"
+TRAIN_GAP_ROLLBACK_CHURN_COST="${TRAIN_GAP_ROLLBACK_CHURN_COST:-$(yaml_get_optional gap_rollback_churn_cost)}"
 TRAIN_DISABLE_GRADIENT_CHECKPOINTING="${TRAIN_DISABLE_GRADIENT_CHECKPOINTING:-$(yaml_get disable_gradient_checkpointing)}"
 TRAIN_GRADIENT_CHECKPOINTING="${TRAIN_GRADIENT_CHECKPOINTING:-$(yaml_get gradient_checkpointing)}"
 TRAIN_USE_REENTRANT_GC="${TRAIN_USE_REENTRANT_GC:-$(yaml_get use_reentrant_gc)}"
@@ -205,6 +270,39 @@ TRAIN_GRADIENT_CHECKPOINTING_KWARGS="${TRAIN_GRADIENT_CHECKPOINTING_KWARGS:-$(ya
 TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE="${TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE:-$(yaml_get per_device_train_batch_size)}"
 TRAIN_GRADIENT_ACCUMULATION_STEPS="${TRAIN_GRADIENT_ACCUMULATION_STEPS:-$(yaml_get gradient_accumulation_steps)}"
 TRAIN_ROLLOUT_SCOPE="${TRAIN_ROLLOUT_SCOPE:-frontier_block}"
+TRAIN_DDP_FIND_UNUSED_PARAMETERS="${TRAIN_DDP_FIND_UNUSED_PARAMETERS:-$(yaml_get_optional ddp_find_unused_parameters)}"
+TRAIN_DDP_FIND_UNUSED_PARAMETERS="${TRAIN_DDP_FIND_UNUSED_PARAMETERS:-false}"
+TRAIN_OUTPUT_DIR="${TRAIN_OUTPUT_DIR:-$(yaml_get_optional output_dir)}"
+TRAIN_OUTPUT_DIR="$(expand_job_template "${TRAIN_OUTPUT_DIR}")"
+
+CONFIG_BASENAME="$(basename "${CONFIG_FILE}")"
+case "${CONFIG_BASENAME}" in
+    training_warmup_sft.yaml)
+        DEFAULT_SDAR_GAP_REMASK_THRESHOLD_SCHEDULE=""
+        DEFAULT_SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE=""
+        DEFAULT_SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE=""
+        ;;
+    training_remask_head_warmup_sft.yaml)
+        DEFAULT_SDAR_GAP_REMASK_THRESHOLD_SCHEDULE=""
+        DEFAULT_SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE=""
+        DEFAULT_SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE=""
+        TRAIN_HEAD_ONLY="true"
+        HEAD_ONLY_TRAINABLE_MODULES="gap_remask_head"
+        ;;
+    training_policy_fixed_threshold.yaml)
+        DEFAULT_SDAR_GAP_REMASK_THRESHOLD_SCHEDULE="0.00:0.50"
+        DEFAULT_SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE="0.00:0.00"
+        DEFAULT_SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE="0.00:0.35"
+        ;;
+    *)
+        DEFAULT_SDAR_GAP_REMASK_THRESHOLD_SCHEDULE="0.00:0.30,0.30:0.50,0.70:0.65"
+        DEFAULT_SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE="0.00:0.08,0.33:0.02,0.67:0.0"
+        DEFAULT_SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE="0.00:0.25,0.33:0.35,0.67:0.4"
+        ;;
+esac
+export SDAR_GAP_REMASK_THRESHOLD_SCHEDULE="${SDAR_GAP_REMASK_THRESHOLD_SCHEDULE:-${DEFAULT_SDAR_GAP_REMASK_THRESHOLD_SCHEDULE}}"
+export SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE="${SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE:-${DEFAULT_SDAR_GAP_REMASK_LOSS_WEIGHT_SCHEDULE}}"
+export SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE="${SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE:-${DEFAULT_SDAR_GAP_GRPO_LOSS_WEIGHT_SCHEDULE}}"
 
 if [[ -n "${TRAIN_CHECKPOINT_PATH}" ]]; then
     TRAIN_MODEL_PATH="${TRAIN_CHECKPOINT_PATH}"
@@ -352,6 +450,7 @@ if [[ -n "${TRAIN_MODEL_PATH}" ]]; then
 fi
 
 if [[ -n "${TRAIN_RESUME_FROM_CHECKPOINT}" ]]; then
+    TRAIN_RESUME_FROM_CHECKPOINT="$(expand_job_template "${TRAIN_RESUME_FROM_CHECKPOINT}")"
     if [[ ! -d "${TRAIN_RESUME_FROM_CHECKPOINT}" ]]; then
         echo "TRAIN_RESUME_FROM_CHECKPOINT must be a checkpoint directory: ${TRAIN_RESUME_FROM_CHECKPOINT}" >&2
         exit 1
@@ -639,7 +738,7 @@ sed \
     -e '/^remask_trace_credit_mode:/d' \
     -e '/^remask_trace_gamma:/d' \
     "${CONFIG_FILE}" | sed "s/%j/${job_id}/g" > "${TMP_CONFIG_FILE}"
-python - "${TMP_CONFIG_FILE}" "${SAVE_STEPS}" "${TRAIN_SAVE_STRATEGY}" "${TRAIN_LOGGING_STRATEGY}" "${TRAIN_HEAD_ONLY}" "${HEAD_ONLY_TRAINABLE_MODULES}" "${TRAIN_DATASET}" "${TRAIN_TOKENIZED_PATH}" "${TRAIN_RUN_NAME_BASE}" "${TRAIN_MIX_STRATEGY}" "${TRAIN_INTERLEAVE_PROBS}" "${TRAIN_GAP_TRAINING_MODE}" "${TRAIN_GAP_ROLLOUT_STEPS}" "${TRAIN_GAP_ROLLOUT_STRATEGY}" "${TRAIN_GAP_ROLLOUT_CONFIDENCE_THRESHOLD}" "${TRAIN_ROLLOUT_SCOPE}" "${TRAIN_GAP_REVEAL_RATIO}" "${TRAIN_GAP_MIN_REVEAL_TOKENS}" "${TRAIN_GAP_REMASK_THRESHOLD}" "${TRAIN_GAP_REMASK_LOSS_WEIGHT}" "${TRAIN_GAP_GLOBAL_LOSS_WEIGHT}" "${TRAIN_GAP_REMASK_DEFAULT_P_MASK}" "${TRAIN_GAP_GRPO_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_NUM_SAMPLES}" "${TRAIN_GAP_GRPO_NUM_PARENTS}" "${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS}" "${TRAIN_GAP_GRPO_CLIP_EPS}" "${TRAIN_GAP_GRPO_ENTROPY_COEF}" "${TRAIN_GAP_GRPO_REMASK_PENALTY}" "${TRAIN_GAP_GRPO_ADVANTAGE_EPS}" "${TRAIN_GAP_GRPO_SAMPLE_PROB_EPS}" "${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_FORMAT_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" "${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" "${TRAIN_GRADIENT_CHECKPOINTING}" "${TRAIN_USE_REENTRANT_GC}" "${TRAIN_GRADIENT_CHECKPOINTING_KWARGS}" "${TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE}" "${TRAIN_GRADIENT_ACCUMULATION_STEPS}" "${TRAIN_MODEL_PATH}" "${TRAIN_RESUME_FROM_CHECKPOINT}" "${TRAIN_LEARNING_RATE}" "${TRAIN_NUM_TRAIN_EPOCHS}" "${TRAIN_CUTOFF_LEN}" "${TRAIN_OVERWRITE_CACHE}" "${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_MIXED_TERMINAL_FILTER}" "${TRAIN_GAP_GRPO_CORRECT_THRESHOLD}" "${TRAIN_GAP_GRPO_MIN_CORRECT_COUNT}" "${TRAIN_GAP_GRPO_MAX_CORRECT_COUNT}" <<'PY'
+python - "${TMP_CONFIG_FILE}" "${SAVE_STEPS}" "${TRAIN_SAVE_STRATEGY}" "${TRAIN_LOGGING_STRATEGY}" "${TRAIN_HEAD_ONLY}" "${HEAD_ONLY_TRAINABLE_MODULES}" "${TRAIN_DATASET}" "${TRAIN_TOKENIZED_PATH}" "${TRAIN_RUN_NAME_BASE}" "${TRAIN_MIX_STRATEGY}" "${TRAIN_INTERLEAVE_PROBS}" "${TRAIN_GAP_TRAINING_MODE}" "${TRAIN_GAP_ROLLOUT_STEPS}" "${TRAIN_GAP_ROLLOUT_STRATEGY}" "${TRAIN_GAP_ROLLOUT_CONFIDENCE_THRESHOLD}" "${TRAIN_ROLLOUT_SCOPE}" "${TRAIN_GAP_REVEAL_RATIO}" "${TRAIN_GAP_MIN_REVEAL_TOKENS}" "${TRAIN_GAP_REMASK_THRESHOLD}" "${TRAIN_GAP_REMASK_SUPERVISION}" "${TRAIN_GAP_REMASK_LOSS_WEIGHT}" "${TRAIN_GAP_GLOBAL_LOSS_WEIGHT}" "${TRAIN_GAP_REMASK_DEFAULT_P_MASK}" "${TRAIN_GAP_GRPO_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_NUM_SAMPLES}" "${TRAIN_GAP_GRPO_NUM_PARENTS}" "${TRAIN_GAP_GRPO_MIN_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_CANDIDATE_WINDOW_BLOCKS}" "${TRAIN_GAP_GRPO_ACTION_GRANULARITY}" "${TRAIN_GAP_GRPO_FIXED_VISIBLE_BLOCKS}" "${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS}" "${TRAIN_GAP_GRPO_CLIP_EPS}" "${TRAIN_GAP_GRPO_ENTROPY_COEF}" "${TRAIN_GAP_GRPO_REMASK_PENALTY}" "${TRAIN_GAP_GRPO_ADVANTAGE_EPS}" "${TRAIN_GAP_GRPO_VALUE_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_VALUE_BASELINE_WEIGHT}" "${TRAIN_GAP_GRPO_USE_BASELINE_BRANCH}" "${TRAIN_GAP_GRPO_SAMPLE_PROB_EPS}" "${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_FORMAT_REWARD_WEIGHT}" "${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" "${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" "${TRAIN_GAP_GRPO_KL_COEF}" "${TRAIN_GAP_GRPO_REF_MODEL_PATH}" "${TRAIN_GAP_ROLLBACK_MAX_BLOCKS}" "${TRAIN_GAP_ROLLBACK_AGE_THRESHOLD_SLOPE}" "${TRAIN_GAP_ROLLBACK_TOKEN_COST}" "${TRAIN_GAP_ROLLBACK_DEPTH_COST}" "${TRAIN_GAP_ROLLBACK_CHURN_COST}" "${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" "${TRAIN_GRADIENT_CHECKPOINTING}" "${TRAIN_USE_REENTRANT_GC}" "${TRAIN_GRADIENT_CHECKPOINTING_KWARGS}" "${TRAIN_PER_DEVICE_TRAIN_BATCH_SIZE}" "${TRAIN_GRADIENT_ACCUMULATION_STEPS}" "${TRAIN_MODEL_PATH}" "${TRAIN_RESUME_FROM_CHECKPOINT}" "${TRAIN_LEARNING_RATE}" "${TRAIN_NUM_TRAIN_EPOCHS}" "${TRAIN_CUTOFF_LEN}" "${TRAIN_OVERWRITE_CACHE}" "${TRAIN_GAP_DIFFUSION_LOSS_WEIGHT}" "${TRAIN_GAP_GRPO_MIXED_TERMINAL_FILTER}" "${TRAIN_GAP_GRPO_CORRECT_THRESHOLD}" "${TRAIN_GAP_GRPO_MIN_CORRECT_COUNT}" "${TRAIN_GAP_GRPO_MAX_CORRECT_COUNT}" "${TRAIN_DATASET_DIR}" "${TRAIN_OUTPUT_DIR}" "${TRAIN_GAP_GRPO_SFT_CE_WEIGHT}" "${TRAIN_GAP_GRPO_BRANCH_DEBUG_INTERVAL}" "${TRAIN_GAP_GRPO_BRANCH_DEBUG_ONCE}" "${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_EXAMPLES}" "${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_BRANCHES}" "${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_CHARS}" "${TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_STRATEGY}" "${TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_SCOPE}" <<'PY'
 import pathlib
 import re
 import sys
@@ -663,44 +762,67 @@ train_rollout_scope = sys.argv[16]
 train_gap_reveal_ratio = sys.argv[17]
 train_gap_min_reveal_tokens = sys.argv[18]
 train_gap_remask_threshold = sys.argv[19]
-train_gap_remask_loss_weight = sys.argv[20]
-train_gap_global_loss_weight = sys.argv[21]
-train_gap_remask_default_p_mask = sys.argv[22]
-train_gap_grpo_loss_weight = sys.argv[23]
-train_gap_grpo_num_samples = sys.argv[24]
-train_gap_grpo_num_parents = sys.argv[25]
-train_gap_grpo_min_visible_blocks = sys.argv[26]
-train_gap_grpo_candidate_window_blocks = sys.argv[27]
-train_gap_grpo_diverse_rollbacks = sys.argv[28]
-train_gap_grpo_clip_eps = sys.argv[29]
-train_gap_grpo_entropy_coef = sys.argv[30]
-train_gap_grpo_remask_penalty = sys.argv[31]
-train_gap_grpo_advantage_eps = sys.argv[32]
-train_gap_grpo_sample_prob_eps = sys.argv[33]
-train_gap_grpo_dense_reward_weight = sys.argv[34]
-train_gap_grpo_terminal_reward_weight = sys.argv[35]
-train_gap_grpo_format_reward_weight = sys.argv[36]
-train_gap_grpo_rollout_temperature = sys.argv[37]
-train_gap_grpo_initial_rollout_temperature = sys.argv[38]
-train_gap_grpo_rollout_top_k = sys.argv[39]
-train_gap_grpo_rollout_top_p = sys.argv[40]
-train_disable_gradient_checkpointing = sys.argv[41]
-train_gradient_checkpointing = sys.argv[42]
-train_use_reentrant_gc = sys.argv[43]
-train_gradient_checkpointing_kwargs = sys.argv[44]
-train_per_device_train_batch_size = sys.argv[45]
-train_gradient_accumulation_steps = sys.argv[46]
-train_model_path = sys.argv[47]
-train_resume_from_checkpoint = sys.argv[48]
-train_learning_rate = sys.argv[49]
-train_num_train_epochs = sys.argv[50]
-train_cutoff_len = sys.argv[51]
-train_overwrite_cache = sys.argv[52]
-train_gap_diffusion_loss_weight = sys.argv[53]
-train_gap_grpo_mixed_terminal_filter = sys.argv[54]
-train_gap_grpo_correct_threshold = sys.argv[55]
-train_gap_grpo_min_correct_count = sys.argv[56]
-train_gap_grpo_max_correct_count = sys.argv[57]
+train_gap_remask_supervision = sys.argv[20]
+train_gap_remask_loss_weight = sys.argv[21]
+train_gap_global_loss_weight = sys.argv[22]
+train_gap_remask_default_p_mask = sys.argv[23]
+train_gap_grpo_loss_weight = sys.argv[24]
+train_gap_grpo_num_samples = sys.argv[25]
+train_gap_grpo_num_parents = sys.argv[26]
+train_gap_grpo_min_visible_blocks = sys.argv[27]
+train_gap_grpo_candidate_window_blocks = sys.argv[28]
+train_gap_grpo_action_granularity = sys.argv[29]
+train_gap_grpo_fixed_visible_blocks = sys.argv[30]
+train_gap_grpo_diverse_rollbacks = sys.argv[31]
+train_gap_grpo_clip_eps = sys.argv[32]
+train_gap_grpo_entropy_coef = sys.argv[33]
+train_gap_grpo_remask_penalty = sys.argv[34]
+train_gap_grpo_advantage_eps = sys.argv[35]
+train_gap_grpo_value_loss_weight = sys.argv[36]
+train_gap_grpo_value_baseline_weight = sys.argv[37]
+train_gap_grpo_use_baseline_branch = sys.argv[38]
+train_gap_grpo_sample_prob_eps = sys.argv[39]
+train_gap_grpo_dense_reward_weight = sys.argv[40]
+train_gap_grpo_terminal_reward_weight = sys.argv[41]
+train_gap_grpo_format_reward_weight = sys.argv[42]
+train_gap_grpo_rollout_temperature = sys.argv[43]
+train_gap_grpo_initial_rollout_temperature = sys.argv[44]
+train_gap_grpo_rollout_top_k = sys.argv[45]
+train_gap_grpo_rollout_top_p = sys.argv[46]
+train_gap_grpo_kl_coef = sys.argv[47]
+train_gap_grpo_ref_model_path = sys.argv[48]
+train_gap_rollback_max_blocks = sys.argv[49]
+train_gap_rollback_age_threshold_slope = sys.argv[50]
+train_gap_rollback_token_cost = sys.argv[51]
+train_gap_rollback_depth_cost = sys.argv[52]
+train_gap_rollback_churn_cost = sys.argv[53]
+train_disable_gradient_checkpointing = sys.argv[54]
+train_gradient_checkpointing = sys.argv[55]
+train_use_reentrant_gc = sys.argv[56]
+train_gradient_checkpointing_kwargs = sys.argv[57]
+train_per_device_train_batch_size = sys.argv[58]
+train_gradient_accumulation_steps = sys.argv[59]
+train_model_path = sys.argv[60]
+train_resume_from_checkpoint = sys.argv[61]
+train_learning_rate = sys.argv[62]
+train_num_train_epochs = sys.argv[63]
+train_cutoff_len = sys.argv[64]
+train_overwrite_cache = sys.argv[65]
+train_gap_diffusion_loss_weight = sys.argv[66]
+train_gap_grpo_mixed_terminal_filter = sys.argv[67]
+train_gap_grpo_correct_threshold = sys.argv[68]
+train_gap_grpo_min_correct_count = sys.argv[69]
+train_gap_grpo_max_correct_count = sys.argv[70]
+train_dataset_dir = sys.argv[71]
+train_output_dir = sys.argv[72]
+train_gap_grpo_sft_ce_weight = sys.argv[73]
+train_gap_grpo_branch_debug_interval = sys.argv[74]
+train_gap_grpo_branch_debug_once = sys.argv[75]
+train_gap_grpo_branch_debug_max_examples = sys.argv[76]
+train_gap_grpo_branch_debug_max_branches = sys.argv[77]
+train_gap_grpo_branch_debug_max_chars = sys.argv[78]
+train_gap_grpo_terminal_rollout_strategy = sys.argv[79]
+train_gap_grpo_terminal_rollout_scope = sys.argv[80]
 text = config_path.read_text()
 
 
@@ -723,6 +845,7 @@ updated = set_key(text, "save_steps", save_steps)
 updated = set_key(updated, "save_strategy", train_save_strategy)
 updated = set_key(updated, "logging_strategy", train_logging_strategy)
 updated = set_key(updated, "dataset", train_dataset)
+updated = set_key(updated, "dataset_dir", train_dataset_dir)
 updated = set_key(updated, "tokenized_path", train_tokenized_path)
 updated = set_key(updated, "mix_strategy", train_mix_strategy)
 updated = set_key(updated, "interleave_probs", train_interleave_probs if train_interleave_probs else "null")
@@ -734,6 +857,7 @@ updated = set_key(updated, "gap_rollout_scope", train_rollout_scope)
 updated = set_key(updated, "gap_reveal_ratio", train_gap_reveal_ratio)
 updated = set_key(updated, "gap_min_reveal_tokens", train_gap_min_reveal_tokens)
 updated = set_key(updated, "gap_remask_threshold", train_gap_remask_threshold)
+updated = set_key(updated, "gap_remask_supervision", train_gap_remask_supervision if train_gap_remask_supervision else "null")
 updated = set_key(updated, "gap_remask_loss_weight", train_gap_remask_loss_weight)
 updated = set_key(updated, "gap_global_loss_weight", train_gap_global_loss_weight)
 updated = set_key(updated, "gap_diffusion_loss_weight", train_gap_diffusion_loss_weight)
@@ -757,6 +881,16 @@ updated = set_key(
 )
 updated = set_key(
     updated,
+    "gap_grpo_action_granularity",
+    train_gap_grpo_action_granularity if train_gap_grpo_action_granularity else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_fixed_visible_blocks",
+    train_gap_grpo_fixed_visible_blocks if train_gap_grpo_fixed_visible_blocks else "null",
+)
+updated = set_key(
+    updated,
     "gap_grpo_diverse_rollbacks",
     train_gap_grpo_diverse_rollbacks if train_gap_grpo_diverse_rollbacks else "null",
 )
@@ -764,6 +898,17 @@ updated = set_key(updated, "gap_grpo_clip_eps", train_gap_grpo_clip_eps)
 updated = set_key(updated, "gap_grpo_entropy_coef", train_gap_grpo_entropy_coef)
 updated = set_key(updated, "gap_grpo_remask_penalty", train_gap_grpo_remask_penalty)
 updated = set_key(updated, "gap_grpo_advantage_eps", train_gap_grpo_advantage_eps)
+updated = set_key(
+    updated,
+    "gap_grpo_value_loss_weight",
+    train_gap_grpo_value_loss_weight if train_gap_grpo_value_loss_weight else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_value_baseline_weight",
+    train_gap_grpo_value_baseline_weight if train_gap_grpo_value_baseline_weight else "null",
+)
+updated = set_key(updated, "gap_grpo_use_baseline_branch", train_gap_grpo_use_baseline_branch)
 updated = set_key(updated, "gap_grpo_sample_prob_eps", train_gap_grpo_sample_prob_eps)
 updated = set_key(updated, "gap_grpo_dense_reward_weight", train_gap_grpo_dense_reward_weight)
 updated = set_key(updated, "gap_grpo_terminal_reward_weight", train_gap_grpo_terminal_reward_weight)
@@ -792,6 +937,73 @@ updated = set_key(
     "gap_grpo_rollout_top_p",
     train_gap_grpo_rollout_top_p if train_gap_grpo_rollout_top_p else "null",
 )
+updated = set_key(
+    updated,
+    "gap_grpo_terminal_rollout_strategy",
+    train_gap_grpo_terminal_rollout_strategy if train_gap_grpo_terminal_rollout_strategy else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_terminal_rollout_scope",
+    train_gap_grpo_terminal_rollout_scope if train_gap_grpo_terminal_rollout_scope else "null",
+)
+updated = set_key(updated, "gap_grpo_kl_coef", train_gap_grpo_kl_coef if train_gap_grpo_kl_coef else "null")
+updated = set_key(
+    updated,
+    "gap_grpo_ref_model_path",
+    f'"{train_gap_grpo_ref_model_path}"' if train_gap_grpo_ref_model_path else "null",
+)
+updated = set_key(updated, "gap_grpo_sft_ce_weight", train_gap_grpo_sft_ce_weight if train_gap_grpo_sft_ce_weight else "null")
+updated = set_key(
+    updated,
+    "gap_grpo_branch_debug_interval",
+    train_gap_grpo_branch_debug_interval if train_gap_grpo_branch_debug_interval else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_branch_debug_once",
+    train_gap_grpo_branch_debug_once if train_gap_grpo_branch_debug_once else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_branch_debug_max_examples",
+    train_gap_grpo_branch_debug_max_examples if train_gap_grpo_branch_debug_max_examples else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_branch_debug_max_branches",
+    train_gap_grpo_branch_debug_max_branches if train_gap_grpo_branch_debug_max_branches else "null",
+)
+updated = set_key(
+    updated,
+    "gap_grpo_branch_debug_max_chars",
+    train_gap_grpo_branch_debug_max_chars if train_gap_grpo_branch_debug_max_chars else "null",
+)
+updated = set_key(
+    updated,
+    "gap_rollback_max_blocks",
+    train_gap_rollback_max_blocks if train_gap_rollback_max_blocks else "null",
+)
+updated = set_key(
+    updated,
+    "gap_rollback_age_threshold_slope",
+    train_gap_rollback_age_threshold_slope if train_gap_rollback_age_threshold_slope else "null",
+)
+updated = set_key(
+    updated,
+    "gap_rollback_token_cost",
+    train_gap_rollback_token_cost if train_gap_rollback_token_cost else "null",
+)
+updated = set_key(
+    updated,
+    "gap_rollback_depth_cost",
+    train_gap_rollback_depth_cost if train_gap_rollback_depth_cost else "null",
+)
+updated = set_key(
+    updated,
+    "gap_rollback_churn_cost",
+    train_gap_rollback_churn_cost if train_gap_rollback_churn_cost else "null",
+)
 updated = set_key(updated, "disable_gradient_checkpointing", train_disable_gradient_checkpointing)
 updated = set_key(updated, "gradient_checkpointing", train_gradient_checkpointing)
 updated = set_key(updated, "use_reentrant_gc", train_use_reentrant_gc)
@@ -799,6 +1011,7 @@ updated = set_key(updated, "gradient_checkpointing_kwargs", train_gradient_check
 updated = set_key(updated, "per_device_train_batch_size", train_per_device_train_batch_size)
 updated = set_key(updated, "gradient_accumulation_steps", train_gradient_accumulation_steps)
 updated = set_key(updated, "resume_from_checkpoint", train_resume_from_checkpoint if train_resume_from_checkpoint else "null")
+updated = set_key(updated, "output_dir", train_output_dir if train_output_dir else "null")
 
 if train_model_path:
     updated = set_key(updated, "model_name_or_path", train_model_path)
@@ -843,8 +1056,17 @@ echo "GAP rollout steps: ${TRAIN_GAP_ROLLOUT_STEPS}" >&2
 echo "GAP rollout strategy: ${TRAIN_GAP_ROLLOUT_STRATEGY}" >&2
 echo "GAP rollout confidence threshold: ${TRAIN_GAP_ROLLOUT_CONFIDENCE_THRESHOLD}" >&2
 echo "GAP reveal ratio: ${TRAIN_GAP_REVEAL_RATIO}" >&2
+echo "GAP GRPO KL coef: ${TRAIN_GAP_GRPO_KL_COEF}" >&2
+echo "GAP GRPO ref model path: ${TRAIN_GAP_GRPO_REF_MODEL_PATH}" >&2
+echo "GAP GRPO SFT CE weight: ${TRAIN_GAP_GRPO_SFT_CE_WEIGHT}" >&2
+echo "GAP GRPO branch debug interval: ${TRAIN_GAP_GRPO_BRANCH_DEBUG_INTERVAL}" >&2
+echo "GAP GRPO branch debug once: ${TRAIN_GAP_GRPO_BRANCH_DEBUG_ONCE}" >&2
+echo "GAP GRPO branch debug max examples: ${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_EXAMPLES}" >&2
+echo "GAP GRPO branch debug max branches: ${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_BRANCHES}" >&2
+echo "GAP GRPO branch debug max chars: ${TRAIN_GAP_GRPO_BRANCH_DEBUG_MAX_CHARS}" >&2
 echo "GAP min reveal tokens: ${TRAIN_GAP_MIN_REVEAL_TOKENS}" >&2
 echo "GAP remask threshold: ${TRAIN_GAP_REMASK_THRESHOLD}" >&2
+echo "GAP remask supervision: ${TRAIN_GAP_REMASK_SUPERVISION}" >&2
 if [[ -n "${SDAR_GAP_REMASK_THRESHOLD_SCHEDULE:-}" ]]; then
     echo "GAP remask threshold schedule: ${SDAR_GAP_REMASK_THRESHOLD_SCHEDULE}" >&2
 fi
@@ -861,6 +1083,7 @@ echo "GAP GRPO diverse rollbacks: ${TRAIN_GAP_GRPO_DIVERSE_ROLLBACKS}" >&2
 echo "GAP GRPO clip eps: ${TRAIN_GAP_GRPO_CLIP_EPS}" >&2
 echo "GAP GRPO entropy coef: ${TRAIN_GAP_GRPO_ENTROPY_COEF}" >&2
 echo "GAP GRPO remask penalty: ${TRAIN_GAP_GRPO_REMASK_PENALTY}" >&2
+echo "GAP GRPO use baseline branch: ${TRAIN_GAP_GRPO_USE_BASELINE_BRANCH}" >&2
 echo "GAP GRPO dense reward weight: ${TRAIN_GAP_GRPO_DENSE_REWARD_WEIGHT}" >&2
 echo "GAP GRPO terminal reward weight: ${TRAIN_GAP_GRPO_TERMINAL_REWARD_WEIGHT}" >&2
 echo "GAP GRPO format reward weight: ${TRAIN_GAP_GRPO_FORMAT_REWARD_WEIGHT}" >&2
@@ -869,9 +1092,13 @@ echo "GAP GRPO correct threshold: ${TRAIN_GAP_GRPO_CORRECT_THRESHOLD}" >&2
 echo "GAP GRPO min correct count: ${TRAIN_GAP_GRPO_MIN_CORRECT_COUNT}" >&2
 echo "GAP GRPO max correct count: ${TRAIN_GAP_GRPO_MAX_CORRECT_COUNT}" >&2
 echo "GAP GRPO rollout temperature: ${TRAIN_GAP_GRPO_ROLLOUT_TEMPERATURE}" >&2
+echo "GAP GRPO terminal rollout strategy: ${TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_STRATEGY}" >&2
+echo "GAP GRPO terminal rollout scope: ${TRAIN_GAP_GRPO_TERMINAL_ROLLOUT_SCOPE}" >&2
 echo "GAP GRPO initial rollout temperature: ${TRAIN_GAP_GRPO_INITIAL_ROLLOUT_TEMPERATURE}" >&2
 echo "GAP GRPO rollout top-k: ${TRAIN_GAP_GRPO_ROLLOUT_TOP_K}" >&2
 echo "GAP GRPO rollout top-p: ${TRAIN_GAP_GRPO_ROLLOUT_TOP_P}" >&2
+echo "GAP GRPO KL coef: ${TRAIN_GAP_GRPO_KL_COEF}" >&2
+echo "GAP GRPO ref model path: ${TRAIN_GAP_GRPO_REF_MODEL_PATH}" >&2
 echo "Disable gradient checkpointing: ${TRAIN_DISABLE_GRADIENT_CHECKPOINTING}" >&2
 echo "Training args gradient checkpointing: ${TRAIN_GRADIENT_CHECKPOINTING}" >&2
 echo "Use reentrant GC: ${TRAIN_USE_REENTRANT_GC}" >&2
@@ -905,13 +1132,30 @@ export PYTHONPATH="${REPO_ROOT}:$(pwd)/src:${PYTHONPATH:-}"
 if [[ -d "${VENDOR_PYTHONPATH}" ]]; then
     export PYTHONPATH="${PYTHONPATH}:${VENDOR_PYTHONPATH}"
 fi
-export CUDA_HOME="${CUDA_HOME:-/work/HPC_software/LMOD/nvidia/packages/cuda-12.6}"
-if [[ ! -x "${CUDA_HOME}/bin/nvcc" ]]; then
-    echo "Cannot find nvcc in ${CUDA_HOME}/bin/nvcc" >&2
-    exit 1
+if [[ -z "${CUDA_HOME:-}" ]]; then
+    for cuda_candidate in \
+        /usr/local/cuda \
+        /usr/local/cuda-13.0 \
+        /usr/local/cuda-12.8 \
+        /usr/local/cuda-12.6 \
+        /work/HPC_software/LMOD/nvidia/packages/cuda-13.0 \
+        /work/HPC_software/LMOD/nvidia/packages/cuda-12.8 \
+        /work/HPC_software/LMOD/nvidia/packages/cuda-12.6
+    do
+        if [[ -x "${cuda_candidate}/bin/nvcc" ]]; then
+            export CUDA_HOME="${cuda_candidate}"
+            break
+        fi
+    done
 fi
-export PATH="${CUDA_HOME}/bin:${TRAIN_ENV_PREFIX}/bin:${PATH}"
-export LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}"
+if [[ -n "${CUDA_HOME:-}" && -x "${CUDA_HOME}/bin/nvcc" ]]; then
+    export PATH="${CUDA_HOME}/bin:${TRAIN_ENV_PREFIX}/bin:${PATH}"
+    export LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}"
+    echo "Using CUDA_HOME=${CUDA_HOME}" >&2
+else
+    export PATH="${TRAIN_ENV_PREFIX}/bin:${PATH}"
+    echo "Warning: nvcc not found; continuing with runtime CUDA from the environment." >&2
+fi
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 DEFAULT_PYTHONWARNINGS='ignore:The '"'"'repr'"'"' attribute with value False was provided to the `Field\(\)` function.*:UserWarning,ignore:The '"'"'frozen'"'"' attribute with value True was provided to the `Field\(\)` function.*:UserWarning'
 export PYTHONWARNINGS="${PYTHONWARNINGS:-${DEFAULT_PYTHONWARNINGS}}"
@@ -933,6 +1177,27 @@ if [[ -z "${master_port}" ]]; then
 fi
 
 nnodes="${SLURM_JOB_NUM_NODES:-$(yaml_get launcher_nnodes)}"
+master_addr="${MASTER_ADDR:-}"
+if [[ -z "${master_addr}" ]]; then
+    if [[ -n "${SLURM_JOB_NODELIST:-}" ]]; then
+        master_addr="$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)"
+    else
+        master_addr="$(yaml_get launcher_master_addr)"
+    fi
+fi
+node_rank="${SLURM_NODEID:-$(yaml_get launcher_node_rank)}"
+nproc_per_node="${SLURM_GPUS_ON_NODE:-$(yaml_get launcher_nproc_per_node)}"
+nproc_per_node="$(echo "${nproc_per_node}" | sed -E 's/[^0-9].*$//')"
+if [[ -z "${nproc_per_node}" ]]; then
+    nproc_per_node="16"
+fi
+if [[ -n "${SLURM_CPUS_PER_TASK:-}" && "${nproc_per_node}" -gt 0 ]]; then
+    omp_threads="$(( SLURM_CPUS_PER_TASK / nproc_per_node ))"
+    if [[ "${omp_threads}" -lt 1 ]]; then
+        omp_threads=1
+    fi
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-${omp_threads}}"
+fi
 if [[ "${nnodes}" == "1" ]]; then
     candidate_port="${master_port}"
     for _attempt in $(seq 0 31); do
@@ -953,11 +1218,46 @@ finally:
     done
 fi
 
-"${TRAIN_ENV_PREFIX}/bin/torchrun" \
-    --nnodes "${nnodes}" \
-    --node_rank "${SLURM_NODEID:-$(yaml_get launcher_node_rank)}" \
-    --nproc_per_node "${SLURM_GPUS_ON_NODE:-$(yaml_get launcher_nproc_per_node)}" \
-    --master_addr "${MASTER_ADDR:-$(yaml_get launcher_master_addr)}" \
-    --master_port "${master_port}" \
-    "$(yaml_get launcher_script)" \
-    "${TMP_CONFIG_FILE}"
+launcher_script="$(yaml_get launcher_script)"
+
+if [[ "${nnodes}" -gt 1 ]]; then
+    export TRAIN_ENV_PREFIX REPO_ROOT VENDOR_PYTHONPATH CUDA_HOME LD_LIBRARY_PATH PYTORCH_CUDA_ALLOC_CONF PYTHONWARNINGS DISABLE_VERSION_CHECK PYTHONNOUSERSITE OMP_NUM_THREADS
+    export master_addr master_port nnodes nproc_per_node launcher_script TMP_CONFIG_FILE
+    srun \
+        --nodes "${nnodes}" \
+        --ntasks "${nnodes}" \
+        --ntasks-per-node 1 \
+        --cpus-per-task "${SLURM_CPUS_PER_TASK:-56}" \
+        --export=ALL \
+        bash -lc '
+            set -euo pipefail
+            cd "'"$(pwd)"'"
+            export PYTHONPATH="'"${REPO_ROOT}"':$(pwd)/src:${PYTHONPATH:-}"
+            if [[ -d "'"${VENDOR_PYTHONPATH}"'" ]]; then
+                export PYTHONPATH="${PYTHONPATH}:'"${VENDOR_PYTHONPATH}"'"
+            fi
+            if [[ -n "'"${CUDA_HOME:-}"'" && -d "'"${CUDA_HOME:-}"'" ]]; then
+                export PATH="'"${CUDA_HOME:-}"'/bin:'"${TRAIN_ENV_PREFIX}"'/bin:${PATH}"
+                export LD_LIBRARY_PATH="'"${CUDA_HOME:-}"'/lib64:${LD_LIBRARY_PATH:-}"
+            else
+                export PATH="'"${TRAIN_ENV_PREFIX}"'/bin:${PATH}"
+            fi
+            exec "'"${TRAIN_ENV_PREFIX}"'/bin/torchrun" \
+                --nnodes "'"${nnodes}"'" \
+                --node_rank "${SLURM_PROCID}" \
+                --nproc_per_node "'"${nproc_per_node}"'" \
+                --master_addr "'"${master_addr}"'" \
+                --master_port "'"${master_port}"'" \
+                "'"${launcher_script}"'" \
+                "'"${TMP_CONFIG_FILE}"'"
+        '
+else
+    "${TRAIN_ENV_PREFIX}/bin/torchrun" \
+        --nnodes "${nnodes}" \
+        --node_rank "${node_rank}" \
+        --nproc_per_node "${nproc_per_node}" \
+        --master_addr "${master_addr}" \
+        --master_port "${master_port}" \
+        "${launcher_script}" \
+        "${TMP_CONFIG_FILE}"
+fi

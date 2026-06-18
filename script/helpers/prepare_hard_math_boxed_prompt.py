@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -35,6 +37,27 @@ def append_prompt_suffix(question: str) -> str:
     return f"{question}\n{PROMPT_SUFFIX}"
 
 
+def normalize_record_prompt(record: dict) -> tuple[dict, bool]:
+    prompt = (record.get("instruction") or record.get("question") or "").strip()
+    if not prompt:
+        return record, False
+
+    updated_prompt = append_prompt_suffix(prompt)
+    changed = updated_prompt != prompt
+
+    record["instruction"] = updated_prompt
+    if "question" in record:
+        record["question"] = updated_prompt
+
+    # Eval prompts do not add a separate system role. Keep the training prefix
+    # aligned with eval by putting the full instruction in the user prompt.
+    if record.get("system"):
+        record["system"] = ""
+        changed = True
+
+    return record, changed
+
+
 def main() -> None:
     args = parse_args()
     input_path = Path(args.input)
@@ -47,21 +70,28 @@ def main() -> None:
 
     total = 0
     rewritten = 0
-    with input_path.open("r", encoding="utf-8") as fin, output_path.open("w", encoding="utf-8") as fout:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with input_path.open("r", encoding="utf-8") as fin, tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=str(output_path.parent),
+        delete=False,
+    ) as fout:
+        temp_output = Path(fout.name)
         for line in fin:
             line = line.strip()
             if not line:
                 continue
             record = json.loads(line)
-            question = (record.get("question") or "").strip()
-            if not question:
+            record, changed = normalize_record_prompt(record)
+            if not (record.get("instruction") or record.get("question")):
                 continue
-            updated_question = append_prompt_suffix(question)
-            if updated_question != question:
+            if changed:
                 rewritten += 1
-            record["question"] = updated_question
             fout.write(json.dumps(record, ensure_ascii=False) + "\n")
             total += 1
+
+    os.replace(temp_output, output_path)
 
     print(f"Wrote {total} samples to {output_path}")
     print(f"Updated prompts: {rewritten}")
