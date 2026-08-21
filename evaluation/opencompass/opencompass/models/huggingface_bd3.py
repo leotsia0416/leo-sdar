@@ -1,5 +1,10 @@
 # flake8: noqa
 # yapf: disable
+import atexit
+import json
+import os
+import time
+import types
 from typing import Dict, List, Optional, Union
 
 from einops import rearrange
@@ -26,6 +31,176 @@ from transformers.cache_utils import (
     Cache,
     DynamicCache,
 )
+
+
+def _patch_block_diffusion_3d_mask(model):
+    inner_model = getattr(model, 'model', None)
+    if inner_model is None or not hasattr(inner_model, '_update_causal_mask'):
+        return
+    if getattr(inner_model, '_sdar_block_diffusion_mask_patched', False):
+        return
+
+    original_update_causal_mask = inner_model._update_causal_mask
+
+    def patched_update_causal_mask(
+        self,
+        attention_mask,
+        input_tensor,
+        cache_position,
+        past_key_values,
+        output_attentions=False,
+    ):
+        # OpenCompass block-diffusion wrappers pass a [B, Q, K] mask that
+        # already encodes the latest-block visibility pattern. Reinterpreting
+        # it as a 2D padding mask corrupts the diffusion attention layout.
+        if isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 3:
+            return attention_mask
+        return original_update_causal_mask(
+            attention_mask,
+            input_tensor,
+            cache_position,
+            past_key_values,
+            output_attentions,
+        )
+
+    inner_model._update_causal_mask = types.MethodType(
+        patched_update_causal_mask, inner_model
+    )
+    inner_model._sdar_block_diffusion_mask_patched = True
+
+
+def _is_allocation_failure(exc: BaseException) -> bool:
+    message = str(exc)
+    markers = (
+        'Cannot allocate memory',
+        "can't allocate memory",
+        'unable to mmap',
+        'std::bad_alloc',
+    )
+    return any(marker in message for marker in markers)
+
+
+def _normalize_dispatch_device_map(device_map):
+    if device_map == 'cuda':
+        if torch.cuda.is_available():
+            return {'': f'cuda:{torch.cuda.current_device()}'}
+        return {'': 'cpu'}
+    if device_map == 'npu':
+        return {'': 'npu'}
+    return device_map
+
+
+def _should_fallback_variable_length_batch(tokens):
+    attention_mask = tokens.get('attention_mask')
+    if attention_mask is None or attention_mask.dim() != 2 or attention_mask.shape[0] <= 1:
+        return False
+    prompt_lengths = attention_mask.sum(dim=1)
+    return bool((prompt_lengths != prompt_lengths[0]).any().item())
+
+
+def _prepare_block_diffusion_batch(prompt, mask_id, gen_length, block_length, device):
+    input_ids = prompt['input_ids'].to(device)
+    batch_size, prompt_length = input_ids.shape
+
+    attention_mask = prompt.get('attention_mask')
+    if attention_mask is None:
+        attention_mask = torch.ones((batch_size, prompt_length), dtype=torch.long, device=device)
+    else:
+        attention_mask = attention_mask.to(device)
+    prompt_lengths = attention_mask.sum(dim=1, dtype=torch.long)
+
+    num_blocks = (prompt_length + gen_length + block_length - 1) // block_length
+    total_length = num_blocks * block_length
+
+    block_mask = torch.tril(torch.ones(num_blocks, num_blocks, device=device), diagonal=0)
+    block_diffusion_attention_mask = (
+        block_mask.repeat_interleave(block_length, dim=0)
+        .repeat_interleave(block_length, dim=1)
+        .unsqueeze(0)
+        .unsqueeze(1)
+        .expand(batch_size, -1, -1, -1)
+        .clone()
+    )
+
+    valid_positions = torch.ones(
+        (batch_size, total_length),
+        dtype=block_diffusion_attention_mask.dtype,
+        device=device,
+    )
+    valid_positions[:, :prompt_length] = attention_mask.to(block_diffusion_attention_mask.dtype)
+    block_diffusion_attention_mask *= valid_positions[:, None, None, :]
+    block_diffusion_attention_mask *= valid_positions[:, None, :, None]
+
+    invalid_prefix = attention_mask.eq(0)
+    if invalid_prefix.any():
+        batch_idx, q_idx = invalid_prefix.nonzero(as_tuple=True)
+        block_diffusion_attention_mask[batch_idx, 0, q_idx, q_idx] = 1
+
+    position_ids = torch.zeros((batch_size, total_length), dtype=torch.long, device=device)
+    prefix_positions = attention_mask.cumsum(dim=1, dtype=torch.long) - 1
+    prefix_positions.masked_fill_(attention_mask.eq(0), 0)
+    position_ids[:, :prompt_length] = prefix_positions
+    if total_length > prompt_length:
+        generation_offsets = torch.arange(total_length - prompt_length, dtype=torch.long, device=device).unsqueeze(0)
+        position_ids[:, prompt_length:] = prompt_lengths.unsqueeze(1) + generation_offsets
+
+    x = torch.full((batch_size, total_length), mask_id, dtype=torch.long, device=device)
+    x[:, :prompt_length] = input_ids.clone()
+
+    return (
+        input_ids,
+        prompt_length,
+        total_length,
+        block_diffusion_attention_mask,
+        position_ids,
+        x,
+    )
+
+
+def _append_jsonl_record(output_path: str, record: dict, logger=None):
+    if not output_path:
+        return
+    try:
+        parent = os.path.dirname(output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(output_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(record, ensure_ascii=False) + '\n')
+    except Exception as exc:  # pragma: no cover - diagnostics only
+        if logger is not None:
+            logger.warning(f'Failed to append jsonl record to {output_path}: {exc}')
+
+
+def _install_forward_counter(model, logger, model_path: Optional[str] = None):
+    if getattr(model, '_sdar_forward_counter_installed', False):
+        return
+
+    output_path = os.getenv('SDAR_FORWARD_COUNT_PATH', '').strip()
+    model._sdar_forward_count = 0
+    original_forward = model.forward
+
+    def counted_forward(self, *args, **kwargs):
+        self._sdar_forward_count = int(getattr(self, '_sdar_forward_count', 0)) + 1
+        return original_forward(*args, **kwargs)
+
+    model.forward = types.MethodType(counted_forward, model)
+    model._sdar_forward_counter_installed = True
+
+    if not output_path:
+        return
+
+    def dump_forward_count():
+        record = {
+            'pid': os.getpid(),
+            'model_path': model_path,
+            'model_class': model.__class__.__name__,
+            'forward_calls': int(getattr(model, '_sdar_forward_count', 0)),
+        }
+        _append_jsonl_record(output_path, record, logger=logger)
+
+    atexit.register(dump_forward_count)
+    if logger is not None:
+        logger.info(f'Forward counter enabled: {output_path}')
 
 def add_gumbel_noise(logits, temperature):
     '''
@@ -69,8 +244,13 @@ def sample_with_temperature_topk_topp(logits, temperature=1.0, top_k=0, top_p=1.
 
     logits = logits.reshape(-1, vocab_size)  # [batch*block, vocab]
 
+    if temperature <= 0:
+        ori_probs = F.softmax(logits, dim=-1)
+        token = torch.argmax(logits, dim=-1, keepdim=True)
+        token_prob = torch.gather(ori_probs, -1, token)
+        return token.view(*orig_shape), token_prob.view(*orig_shape)
+
     # 1️⃣ 原始概率：先应用温度，然后 softmax
-    assert temperature > 0, "Temperature must be positive"
     logits = logits / temperature if temperature != 1.0 else logits
     ori_probs = F.softmax(logits, dim=-1)  # 用于置信度排序
 
@@ -107,6 +287,36 @@ def get_num_transfer_tokens(block_length, steps):
 
     return num_transfer_tokens
 
+
+def _build_stop_token_sequences(stop_words, tokenizer):
+    stop_sequences = []
+    for stop in stop_words:
+        sequence = tokenizer.encode(stop, add_special_tokens=False)
+        if sequence:
+            stop_sequences.append(sequence)
+    return stop_sequences
+
+
+def _match_stop_sequences(token_ids: torch.LongTensor, stop_sequences) -> torch.BoolTensor:
+    matches = torch.zeros(token_ids.shape[0], dtype=torch.bool, device=token_ids.device)
+    if token_ids.numel() == 0 or not stop_sequences:
+        return matches
+
+    for sequence in stop_sequences:
+        seq_len = len(sequence)
+        if seq_len == 0:
+            continue
+        if seq_len == 1:
+            matches |= token_ids.eq(sequence[0]).any(dim=1)
+            continue
+        if token_ids.shape[1] < seq_len:
+            continue
+        sequence_tensor = token_ids.new_tensor(sequence)
+        windows = token_ids.unfold(1, seq_len, 1)
+        matches |= windows.eq(sequence_tensor).all(dim=-1).any(dim=1)
+
+    return matches
+
 @torch.no_grad()
 def block_diffusion_generate(
     model,
@@ -121,7 +331,8 @@ def block_diffusion_generate(
     top_p=1.0,
     remasking='low_confidence',
     threshold=1.0,
-    stopping_criteria_idx=None):
+    stopping_criteria_sequences=None,
+    return_stats=False):
     '''
     Args:
         model: Mask predictor.
@@ -135,33 +346,14 @@ def block_diffusion_generate(
         mask_id: The toke id of [MASK]
     '''
 
-    # 仅仅支持单个输入，不支持 batch inference
-    input_ids = prompt['input_ids']
-    prompt_length = input_ids.shape[1]
-    attention_mask = prompt['attention_mask']
-    tokenizer = tokenizer
-    past_key_values = DynamicCache()
-
-    # prepare block_diag and position_ids
-    num_blocks = (input_ids.shape[1] + gen_length + block_length - 1) // block_length
-    total_length = num_blocks * block_length
-    # 生成块级下三角掩码（num_blocks × num_blocks）
-    block_mask = torch.tril(
-        torch.ones(num_blocks, num_blocks, device=model.device),
-        diagonal=0
+    input_ids, prompt_length, total_length, block_diffusion_attention_mask, position_ids, x = (
+        _prepare_block_diffusion_batch(prompt, mask_id, gen_length, block_length, model.device)
     )
-    # 扩展到每个块内部（变成 total_length × total_length）
-    block_diffusion_attention_mask = block_mask.repeat_interleave(block_length, dim=0) \
-                                .repeat_interleave(block_length, dim=1) \
-                                .unsqueeze(0)  # 添加 batch 维度
-
-    position_ids = torch.arange(
-        0, total_length, dtype=torch.long, device=input_ids.device).unsqueeze(0)
-
-    # prepare input_ids
-    x = torch.full((input_ids.shape[0], total_length),
-                   mask_id, dtype=torch.long).to(model.device)
-    x[:, :input_ids.shape[1]] = input_ids.clone()
+    past_key_values = DynamicCache()
+    num_blocks = total_length // block_length
+    prefill_forward_calls = 0
+    decode_forward_calls = 0
+    generated_blocks = 0
 
     # calculate prefill_length
     prefill_blocks = input_ids.shape[1] // block_length
@@ -171,7 +363,7 @@ def block_diffusion_generate(
     if prefill_length > 0:
         # 预填充阶段，计算得到 kv cache
         cur_x = x[:, :prefill_length]
-        cur_attn_mask = block_diffusion_attention_mask[:, :prefill_length, :prefill_length]
+        cur_attn_mask = block_diffusion_attention_mask[:, :, :prefill_length, :prefill_length]
         cur_position_ids = position_ids[:, :prefill_length]
         _ = model(
             input_ids=cur_x,
@@ -180,15 +372,22 @@ def block_diffusion_generate(
             past_key_values=past_key_values, # 这是一个全局变量
             use_cache=True,
             store_kv=True)
+        prefill_forward_calls += 1
 
     # generate output recursively
     assert block_length % denoising_steps == 0 and block_length >= denoising_steps
     num_transfer_tokens = get_num_transfer_tokens(block_length, denoising_steps)
     end_generate = False
+    finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=x.device)
     for num_block in range(prefill_blocks, num_blocks):
+        generated_blocks += 1
         cur_x = x[:, num_block * block_length: (num_block + 1) * block_length]
-        cur_attn_mask = block_diffusion_attention_mask[:, num_block *
-            block_length: (num_block + 1) * block_length, :(num_block + 1) * block_length]
+        cur_attn_mask = block_diffusion_attention_mask[
+            :,
+            :,
+            num_block * block_length: (num_block + 1) * block_length,
+            :(num_block + 1) * block_length,
+        ]
         cur_position_ids = position_ids[:, num_block * block_length: (num_block + 1) * block_length]
         for i in range(denoising_steps + 1): # 有一步需要专门用于缓存 kv cache，后续可以优化掉
             mask_index = (cur_x == mask_id)
@@ -200,6 +399,7 @@ def block_diffusion_generate(
                     past_key_values=past_key_values,
                     use_cache=True,
                     store_kv=True)
+                decode_forward_calls += 1
                 break
             else:
                 logits = model(
@@ -209,6 +409,7 @@ def block_diffusion_generate(
                     past_key_values=past_key_values,
                     use_cache=True,
                     store_kv=False).logits
+                decode_forward_calls += 1
 
                 logits_with_noise = add_gumbel_noise(
                     logits, temperature=temperature)
@@ -262,14 +463,32 @@ def block_diffusion_generate(
                 cur_x[transfer_index] = x0[transfer_index]
 
         x[:, num_block * block_length: (num_block + 1) * block_length] = cur_x
-        for stop_idx in stopping_criteria_idx:
-            if stop_idx in x[:, prompt_length:]:
-                end_generate = True
-                break
+        if stopping_criteria_sequences:
+            generated_prefix = x[:, prompt_length: (num_block + 1) * block_length]
+            finished |= _match_stop_sequences(generated_prefix, stopping_criteria_sequences)
+            end_generate = bool(finished.all().item())
         if end_generate:
             break
 
-    return x
+    if not return_stats:
+        return x
+
+    stats = {
+        'prefill_forward_calls': int(prefill_forward_calls),
+        'decode_forward_calls': int(decode_forward_calls),
+        'total_generation_forward_calls': int(prefill_forward_calls + decode_forward_calls),
+        'generated_blocks': int(generated_blocks),
+        'generated_token_slots': int(max(0, generated_blocks - prefill_blocks) * block_length),
+        'prefill_blocks': int(prefill_blocks),
+        'num_blocks_total': int(num_blocks),
+        'block_length': int(block_length),
+        'gen_length': int(gen_length),
+        'denoising_steps': int(denoising_steps),
+        'threshold': float(threshold),
+        'remasking': remasking,
+        'stopped_early': bool(end_generate),
+    }
+    return x, stats
 
 
 def forward_add_noise(
@@ -496,7 +715,7 @@ class BD3withChatTemplate(BaseModel):
         raise ValueError('pad_token_id is not set for this tokenizer. Please set `pad_token_id={PAD_TOKEN_ID}` in model_cfg.')
 
     def _load_model(self, path: str, kwargs: dict, peft_path: Optional[str] = None, peft_kwargs: dict = dict()):
-        from transformers import AutoModel, AutoModelForCausalLM
+        from transformers import AutoConfig, AutoModel, AutoModelForCausalLM
 
         DEFAULT_MODEL_KWARGS = dict(device_map='cuda', trust_remote_code=True)
         model_kwargs = DEFAULT_MODEL_KWARGS
@@ -506,11 +725,67 @@ class BD3withChatTemplate(BaseModel):
         if is_npu_available():
             model_kwargs['device_map'] = 'npu'
 
+        def load_via_dispatch(auto_cls):
+            from accelerate import load_checkpoint_and_dispatch
+
+            config = AutoConfig.from_pretrained(
+                path,
+                trust_remote_code=model_kwargs.get('trust_remote_code', True),
+            )
+            from_config_kwargs = {}
+            if 'torch_dtype' in model_kwargs:
+                from_config_kwargs['torch_dtype'] = model_kwargs['torch_dtype']
+            with torch.device('meta'):
+                model = auto_cls.from_config(
+                    config,
+                    trust_remote_code=model_kwargs.get('trust_remote_code', True),
+                    **from_config_kwargs,
+                )
+            if hasattr(model, 'tie_weights'):
+                model.tie_weights()
+            dispatch_kwargs = dict(
+                device_map=_normalize_dispatch_device_map(model_kwargs.get('device_map', 'cuda')),
+            )
+            if 'torch_dtype' in model_kwargs:
+                dispatch_kwargs['dtype'] = model_kwargs['torch_dtype']
+            return load_checkpoint_and_dispatch(model, path, **dispatch_kwargs)
+
         try:
             self.model = AutoModelForCausalLM.from_pretrained(path, **model_kwargs)
             # self.model = self.model.to(torch.float16)
+        except RuntimeError as exc:
+            if _is_allocation_failure(exc):
+                self.logger.warning(
+                    'Falling back to accelerate meta-init loading after allocation failure: '
+                    f'{exc}'
+                )
+                self.model = load_via_dispatch(AutoModelForCausalLM)
+            else:
+                raise
+        except MemoryError as exc:
+            self.logger.warning(
+                'Falling back to accelerate meta-init loading after MemoryError: '
+                f'{exc}'
+            )
+            self.model = load_via_dispatch(AutoModelForCausalLM)
         except ValueError:
-            self.model = AutoModel.from_pretrained(path, **model_kwargs)
+            try:
+                self.model = AutoModel.from_pretrained(path, **model_kwargs)
+            except RuntimeError as exc:
+                if _is_allocation_failure(exc):
+                    self.logger.warning(
+                        'Falling back to accelerate meta-init loading after allocation failure: '
+                        f'{exc}'
+                    )
+                    self.model = load_via_dispatch(AutoModel)
+                else:
+                    raise
+            except MemoryError as exc:
+                self.logger.warning(
+                    'Falling back to accelerate meta-init loading after MemoryError: '
+                    f'{exc}'
+                )
+                self.model = load_via_dispatch(AutoModel)
 
         if peft_path is not None:
             from peft import PeftModel
@@ -520,6 +795,8 @@ class BD3withChatTemplate(BaseModel):
         print(f"model configs:\n{self.model.config}")
         print(f"model 参数类型: {next(self.model.parameters()).dtype}")
         self.model.eval()
+        _patch_block_diffusion_3d_mask(self.model)
+        _install_forward_counter(self.model, self.logger, model_path=path)
         self.model.generation_config.do_sample = False
 
     def get_ppl_tokenwise(self, inputs: List[str], label: List[List[int]], mask_length: Optional[List[int]] = None) -> List[float]:
@@ -760,8 +1037,12 @@ class BD3withChatTemplate(BaseModel):
         if min_out_len is not None:
             generation_kwargs['min_new_tokens'] = min_out_len
         generation_kwargs['pad_token_id'] = self.tokenizer.pad_token_id
-        stopping_criteria_idx = [self.tokenizer.encode(stop, add_special_tokens=False)[0] for stop in stopping_criteria]
-        outputs = block_diffusion_generate(
+        stopping_criteria_sequences = _build_stop_token_sequences(stopping_criteria, self.tokenizer)
+        efficiency_output_path = os.getenv('SDAR_DECODE_EFFICIENCY_PATH', '').strip()
+        prompt_token_counts = tokens['attention_mask'].sum(dim=1).detach().cpu().tolist()
+        forward_calls_before = int(getattr(self.model, '_sdar_forward_count', 0))
+        wall_time_start = time.perf_counter()
+        outputs, generation_stats = block_diffusion_generate(
             self.model,
             self.tokenizer,
             tokens,
@@ -775,13 +1056,40 @@ class BD3withChatTemplate(BaseModel):
             # cfg_scale=generation_kwargs['cfg_scale'],
             remasking=generation_kwargs['remasking'],
             threshold=generation_kwargs['threshold'],
-            stopping_criteria_idx=stopping_criteria_idx,
-            )[:, tokens["input_ids"].shape[1]:]
+            stopping_criteria_sequences=stopping_criteria_sequences,
+            return_stats=True,
+            )
+        wall_time_sec = time.perf_counter() - wall_time_start
+        forward_calls_after = int(getattr(self.model, '_sdar_forward_count', 0))
+        outputs = outputs[:, tokens["input_ids"].shape[1]:]
 
         decodeds = self.tokenizer.batch_decode(outputs, skip_special_tokens=False)
         decodeds = [t.replace('<|MASK|>', '') for t in decodeds]
         for stop in stopping_criteria:
             decodeds = [t.split(stop)[0] for t in decodeds]
+        final_output_token_counts = []
+        final_output_char_counts = []
+        for decoded in decodeds:
+            token_ids = self.tokenizer.encode(decoded, add_special_tokens=False)
+            final_output_token_counts.append(int(len(token_ids)))
+            final_output_char_counts.append(int(len(decoded)))
+
+        efficiency_record = {
+            'pid': os.getpid(),
+            'model_class': self.model.__class__.__name__,
+            'model_path': getattr(self.model, 'name_or_path', None),
+            'batch_size': int(batch_size),
+            'prompts': messages,
+            'prompt_token_counts': [int(v) for v in prompt_token_counts],
+            'final_output_token_counts': final_output_token_counts,
+            'final_output_char_counts': final_output_char_counts,
+            'wall_time_sec': float(wall_time_sec),
+            'forward_calls_before': int(forward_calls_before),
+            'forward_calls_after': int(forward_calls_after),
+            'forward_calls_batch_delta': int(forward_calls_after - forward_calls_before),
+            **generation_stats,
+        }
+        _append_jsonl_record(efficiency_output_path, efficiency_record, logger=self.logger)
         return decodeds
 
     def get_token_len(self, prompt: str) -> int:

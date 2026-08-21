@@ -102,6 +102,80 @@ def patch_config(
         else:
             model_args.compute_dtype = infer_optim_dtype(model_dtype=getattr(config, "torch_dtype", None))
 
+    setattr(config, "gap_enable", model_args.gap_enable)
+    gap_optional_args = {
+        "gap_training_mode": model_args.gap_training_mode,
+        "gap_puma_streaming": model_args.gap_puma_streaming,
+        "gap_rollout_steps": model_args.gap_rollout_steps,
+        "gap_rollout_strategy": model_args.gap_rollout_strategy,
+        "gap_rollout_confidence_threshold": model_args.gap_rollout_confidence_threshold,
+        "gap_rollout_scope": model_args.gap_rollout_scope,
+        "gap_reveal_ratio": model_args.gap_reveal_ratio,
+        "gap_min_reveal_tokens": model_args.gap_min_reveal_tokens,
+        "gap_remask_threshold": model_args.gap_remask_threshold,
+        "gap_remask_loss_weight": model_args.gap_remask_loss_weight,
+        "gap_global_loss_weight": model_args.gap_global_loss_weight,
+        "gap_diffusion_loss_weight": model_args.gap_diffusion_loss_weight,
+        "gap_remask_default_p_mask": model_args.gap_remask_default_p_mask,
+        "gap_remask_scope": model_args.gap_remask_scope,
+        "gap_loss_scope": model_args.gap_loss_scope,
+        "gap_noisy_context_loss_weight": model_args.gap_noisy_context_loss_weight,
+        "gap_projected_aux_loss_weight": model_args.gap_projected_aux_loss_weight,
+        "gap_remask_stage_mode": model_args.gap_remask_stage_mode,
+        "gap_remask_supervision": model_args.gap_remask_supervision,
+        "gap_remask_adv_warmup_ratio": model_args.gap_remask_adv_warmup_ratio,
+        "gap_remask_adv_max_candidates": model_args.gap_remask_adv_max_candidates,
+        "gap_curriculum_enable": model_args.gap_curriculum_enable,
+        "gap_curriculum_warmup_ratio": model_args.gap_curriculum_warmup_ratio,
+        "gap_curriculum_min_coupling": model_args.gap_curriculum_min_coupling,
+        "gap_grpo_loss_weight": model_args.gap_grpo_loss_weight,
+        "gap_grpo_num_samples": model_args.gap_grpo_num_samples,
+        "gap_grpo_num_parents": model_args.gap_grpo_num_parents,
+        "gap_grpo_action_granularity": model_args.gap_grpo_action_granularity,
+        "gap_grpo_min_visible_blocks": model_args.gap_grpo_min_visible_blocks,
+        "gap_grpo_fixed_visible_blocks": model_args.gap_grpo_fixed_visible_blocks,
+        "gap_grpo_candidate_window_blocks": model_args.gap_grpo_candidate_window_blocks,
+        "gap_grpo_anchor_bias_power": model_args.gap_grpo_anchor_bias_power,
+        "gap_grpo_diverse_rollbacks": model_args.gap_grpo_diverse_rollbacks,
+        "gap_grpo_clip_eps": model_args.gap_grpo_clip_eps,
+        "gap_grpo_entropy_coef": model_args.gap_grpo_entropy_coef,
+        "gap_grpo_remask_penalty": model_args.gap_grpo_remask_penalty,
+        "gap_grpo_advantage_eps": model_args.gap_grpo_advantage_eps,
+        "gap_grpo_value_loss_weight": model_args.gap_grpo_value_loss_weight,
+        "gap_grpo_value_baseline_weight": model_args.gap_grpo_value_baseline_weight,
+        "gap_grpo_use_baseline_branch": model_args.gap_grpo_use_baseline_branch,
+        "gap_grpo_sample_prob_eps": model_args.gap_grpo_sample_prob_eps,
+        "gap_grpo_dense_reward_weight": model_args.gap_grpo_dense_reward_weight,
+        "gap_grpo_terminal_reward_weight": model_args.gap_grpo_terminal_reward_weight,
+        "gap_grpo_format_reward_weight": model_args.gap_grpo_format_reward_weight,
+        "gap_grpo_mixed_terminal_filter": model_args.gap_grpo_mixed_terminal_filter,
+        "gap_grpo_correct_threshold": model_args.gap_grpo_correct_threshold,
+        "gap_grpo_min_correct_count": model_args.gap_grpo_min_correct_count,
+        "gap_grpo_max_correct_count": model_args.gap_grpo_max_correct_count,
+        "gap_grpo_rollout_temperature": model_args.gap_grpo_rollout_temperature,
+        "gap_grpo_initial_rollout_temperature": model_args.gap_grpo_initial_rollout_temperature,
+        "gap_grpo_rollout_top_k": model_args.gap_grpo_rollout_top_k,
+        "gap_grpo_terminal_rollout_strategy": model_args.gap_grpo_terminal_rollout_strategy,
+        "gap_grpo_terminal_rollout_scope": model_args.gap_grpo_terminal_rollout_scope,
+        "gap_rollback_max_blocks": model_args.gap_rollback_max_blocks,
+        "gap_rollback_age_threshold_slope": model_args.gap_rollback_age_threshold_slope,
+        "gap_rollback_token_cost": model_args.gap_rollback_token_cost,
+        "gap_rollback_depth_cost": model_args.gap_rollback_depth_cost,
+        "gap_rollback_churn_cost": model_args.gap_rollback_churn_cost,
+        "gap_grpo_rollout_top_p": model_args.gap_grpo_rollout_top_p,
+        "gap_grpo_kl_coef": model_args.gap_grpo_kl_coef,
+        "gap_grpo_ref_model_path": model_args.gap_grpo_ref_model_path,
+        "gap_grpo_sft_ce_weight": model_args.gap_grpo_sft_ce_weight,
+        "gap_grpo_branch_debug_interval": model_args.gap_grpo_branch_debug_interval,
+        "gap_grpo_branch_debug_once": model_args.gap_grpo_branch_debug_once,
+        "gap_grpo_branch_debug_max_examples": model_args.gap_grpo_branch_debug_max_examples,
+        "gap_grpo_branch_debug_max_branches": model_args.gap_grpo_branch_debug_max_branches,
+        "gap_grpo_branch_debug_max_chars": model_args.gap_grpo_branch_debug_max_chars,
+    }
+    for attr_name, attr_value in gap_optional_args.items():
+        if attr_value is not None:
+            setattr(config, attr_name, attr_value)
+
     configure_attn_implementation(config, model_args)
     configure_rope(config, model_args)
     configure_longlora(config, model_args, is_trainable)
@@ -173,6 +247,12 @@ def patch_model(
 
     if add_valuehead:
         prepare_valuehead_model(model)
+
+    setattr(model, "_gap_reward_tokenizer", tokenizer)
+    setattr(model, "_grpo_tokenizer", tokenizer)
+    if hasattr(model, "model"):
+        setattr(model.model, "_gap_reward_tokenizer", tokenizer)
+        setattr(model.model, "_grpo_tokenizer", tokenizer)
 
     if model_args.resize_vocab:
         resize_embedding_layer(model, tokenizer)

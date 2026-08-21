@@ -17,6 +17,8 @@
 
 import json
 import os
+import sys
+import time
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -43,6 +45,14 @@ if TYPE_CHECKING:
 logger = logging.get_logger(__name__)
 
 
+def _gap_debug_markers_enabled() -> bool:
+    return os.getenv("SDAR_GAP_COARSE_MARKERS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _gap_is_rank0_process() -> bool:
+    return os.getenv("RANK", "0") == "0"
+
+
 class CustomSeq2SeqTrainer(Seq2SeqTrainer):
     r"""Inherits Seq2SeqTrainer to compute generative metrics such as BLEU and ROUGE."""
 
@@ -59,10 +69,10 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             self.processing_class: PreTrainedTokenizer = kwargs.get("tokenizer")
 
         super().__init__(**kwargs)
-        if processor is not None:
-            # avoid wrong loss under gradient accumulation
-            # https://github.com/huggingface/transformers/pull/36044#issuecomment-2746657112
-            self.model_accepts_loss_kwargs = False
+        # Our text models expose `**kwargs` in forward for attention internals, but they do not
+        # consume `num_items_in_batch`. Force the trainer to apply gradient-accumulation scaling
+        # itself so the reported loss stays on the same scale as the component metrics.
+        self.model_accepts_loss_kwargs = False
 
         self.finetuning_args = finetuning_args
         if gen_kwargs is not None:
@@ -82,6 +92,33 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             from ..trainer_utils import dft_loss_func
 
             self.compute_loss_func = dft_loss_func
+
+        self._loss_metric_sums: dict[str, torch.Tensor] = {}
+        self._loss_metric_counts: dict[str, torch.Tensor] = {}
+        self._loss_metric_total_count = torch.zeros((), dtype=torch.float32, device=self.args.device)
+        self._loss_metric_last_logged_step = 0
+
+    @override
+    def _wrap_model(self, model, training: bool = True, dataloader=None):
+        model = super()._wrap_model(model, training=training, dataloader=dataloader)
+
+        ddp_handler = getattr(self.accelerator, "ddp_handler", None)
+        if training and ddp_handler is not None and getattr(model, "is_gradient_checkpointing", False):
+            raw_model = self.accelerator.unwrap_model(model, keep_torch_compile=False)
+            config = getattr(raw_model, "config", None)
+            uses_dynamic_gap_graph = bool(getattr(config, "gap_enable", False)) and getattr(
+                config, "gap_training_mode", None
+            ) in {"puma", "remask"}
+
+            if uses_dynamic_gap_graph:
+                logger.info_rank0(
+                    "Skipped DDP static graph because GAP generated-window training uses a dynamic autograd graph."
+                )
+            else:
+                ddp_handler.static_graph = True
+                logger.info_rank0("Enabled DDP static graph to support gradient checkpointing safely.")
+
+        return model
 
     @override
     def create_optimizer(self) -> "torch.optim.Optimizer":
@@ -105,7 +142,101 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
 
     @override
     def compute_loss(self, model, inputs, *args, **kwargs):
-        return super().compute_loss(model, inputs, *args, **kwargs)
+        if _gap_debug_markers_enabled() and _gap_is_rank0_process():
+            input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else None
+            labels = inputs.get("labels") if isinstance(inputs, dict) else None
+            keys = sorted(inputs.keys()) if isinstance(inputs, dict) else []
+            print(
+                "[GAP trainer coarse] "
+                f"step={self.state.global_step} entering_compute_loss "
+                f"keys={keys} "
+                f"input_shape={tuple(input_ids.shape) if torch.is_tensor(input_ids) else None} "
+                f"label_tokens={int((labels != IGNORE_INDEX).sum().item()) if torch.is_tensor(labels) else -1}",
+                file=sys.stderr,
+                flush=True,
+            )
+        loss_start = time.perf_counter()
+        result = super().compute_loss(model, inputs, *args, **kwargs)
+        if _gap_debug_markers_enabled() and _gap_is_rank0_process():
+            loss_value = result[0] if isinstance(result, tuple) else result
+            print(
+                "[GAP trainer coarse] "
+                f"step={self.state.global_step} finished_compute_loss "
+                f"sec={time.perf_counter() - loss_start:.2f} "
+                f"loss={float(loss_value.detach().float().item()) if torch.is_tensor(loss_value) else loss_value}",
+                file=sys.stderr,
+                flush=True,
+            )
+        self._accumulate_loss_metrics(model)
+        return result
+
+    def _accumulate_loss_metrics(self, model: "torch.nn.Module") -> None:
+        raw_model = self.accelerator.unwrap_model(model, keep_torch_compile=False)
+        metrics = getattr(raw_model, "_last_loss_metrics", None)
+        if not metrics:
+            return
+
+        total_count = torch.ones((), dtype=torch.float32, device=self.args.device)
+        if self.args.gradient_accumulation_steps > 1:
+            total_count = total_count / self.args.gradient_accumulation_steps
+        self._loss_metric_total_count = self._loss_metric_total_count.to(total_count.device) + total_count
+
+        for name, value in metrics.items():
+            if not torch.is_tensor(value):
+                value = torch.tensor(value, device=self.args.device)
+
+            metric_value = value.detach().float().clone()
+            metric_count = torch.ones((), dtype=torch.float32, device=metric_value.device)
+            if self.args.gradient_accumulation_steps > 1:
+                metric_value = metric_value / self.args.gradient_accumulation_steps
+                metric_count = metric_count / self.args.gradient_accumulation_steps
+
+            if metric_value.numel() != 1:
+                metric_value = metric_value.mean()
+
+            if name in self._loss_metric_sums:
+                self._loss_metric_sums[name] += metric_value
+                self._loss_metric_counts[name] += metric_count
+            else:
+                self._loss_metric_sums[name] = metric_value
+                self._loss_metric_counts[name] = metric_count
+
+    def _gather_loss_metric_names(self) -> list[str]:
+        local_names = sorted(self._loss_metric_sums)
+        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+            return local_names
+
+        gathered_names = [None for _ in range(torch.distributed.get_world_size())]
+        torch.distributed.all_gather_object(gathered_names, local_names)
+        return sorted({name for names in gathered_names for name in (names or [])})
+
+    @override
+    def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
+        if "loss" in logs:
+            steps_since_last_log = self.state.global_step - self._loss_metric_last_logged_step
+            if steps_since_last_log > 0:
+                gathered_total_count = self._nested_gather(self._loss_metric_total_count).sum().clamp_min(1.0)
+                for name in self._gather_loss_metric_names():
+                    value = self._loss_metric_sums.get(name)
+                    count = self._loss_metric_counts.get(name)
+                    if value is None:
+                        value = torch.zeros((), dtype=torch.float32, device=self.args.device)
+                    if count is None:
+                        count = torch.zeros((), dtype=torch.float32, device=self.args.device)
+
+                    gathered_value = self._nested_gather(value).sum()
+                    if name == "grpo_skipped_long_batch":
+                        gathered_count = gathered_total_count
+                    else:
+                        gathered_count = self._nested_gather(count).sum().clamp_min(1.0)
+                    logs[name] = round((gathered_value / gathered_count).item(), 4)
+
+            self._loss_metric_sums.clear()
+            self._loss_metric_counts.clear()
+            self._loss_metric_total_count = torch.zeros((), dtype=torch.float32, device=self.args.device)
+            self._loss_metric_last_logged_step = self.state.global_step
+
+        super().log(logs, start_time)
 
     @override
     def prediction_step(

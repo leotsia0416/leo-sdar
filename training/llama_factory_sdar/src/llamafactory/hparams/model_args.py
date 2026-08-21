@@ -171,6 +171,278 @@ class BaseModelArguments:
         default=False,
         metadata={"help": "Whether to trust the execution of code from datasets/models defined on the Hub or not."},
     )
+    gap_enable: bool = field(
+        default=False,
+        metadata={"help": "Enable GAP/remask teacher-forced rollout training for SDAR models."},
+    )
+    gap_training_mode: Optional[Literal["remask", "puma"]] = field(
+        default=None,
+        metadata={"help": "Training objective variant for GAP: remask novelty or pure PUMA-style teacher-forced rollout."},
+    )
+    gap_puma_streaming: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Whether to keep a streaming teacher-forced chain buffer when GAP training mode is PUMA."},
+    )
+    gap_rollout_steps: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of rollout denoising steps before GAP projection. Defaults to block_size."},
+    )
+    gap_rollout_strategy: Optional[Literal["sequential", "low_confidence_static", "low_confidence_dynamic"]] = field(
+        default=None,
+        metadata={"help": "Token reveal strategy used during GAP teacher-forced rollout."},
+    )
+    gap_rollout_confidence_threshold: Optional[float] = field(
+        default=None,
+        metadata={"help": "Confidence threshold for dynamic GAP rollout token reveal."},
+    )
+    gap_rollout_scope: Optional[Literal["all", "frontier_block"]] = field(
+        default=None,
+        metadata={"help": "Scope of tokens eligible for GAP rollout reveals during training."},
+    )
+    gap_reveal_ratio: Optional[float] = field(
+        default=None,
+        metadata={"help": "Fraction of masked tokens selected as GAP remask candidates."},
+    )
+    gap_min_reveal_tokens: Optional[int] = field(
+        default=None,
+        metadata={"help": "Minimum number of candidate tokens selected per sample in GAP remask training."},
+    )
+    gap_remask_threshold: Optional[float] = field(
+        default=None,
+        metadata={"help": "Sigmoid threshold used to turn GAP remask logits into remask decisions."},
+    )
+    gap_remask_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Loss weight applied to the GAP remask classification loss."},
+    )
+    gap_global_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Auxiliary diffusion loss weight applied to masked targets outside the frontier scope."},
+    )
+    gap_diffusion_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Global weight applied to the main GAP diffusion cross-entropy loss."},
+    )
+    gap_remask_default_p_mask: Optional[float] = field(
+        default=None,
+        metadata={"help": "Fallback p_mask assigned to projected GAP remask tokens."},
+    )
+    gap_remask_scope: Optional[Literal["all", "frontier_block"]] = field(
+        default=None,
+        metadata={"help": "Scope of tokens eligible for GAP remask candidate selection during training."},
+    )
+    gap_loss_scope: Optional[Literal["all", "frontier_block"]] = field(
+        default=None,
+        metadata={"help": "Legacy scope selector for auxiliary GAP diffusion losses."},
+    )
+    gap_noisy_context_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Legacy auxiliary loss weight on noisy-context GAP targets."},
+    )
+    gap_projected_aux_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Legacy auxiliary loss weight on projected GAP states."},
+    )
+    gap_remask_stage_mode: Optional[str] = field(
+        default=None,
+        metadata={"help": "Legacy GAP remask stage mode flag kept for backward-compatible config parsing."},
+    )
+    gap_remask_supervision: Optional[str] = field(
+        default=None,
+        metadata={"help": "Legacy GAP remask supervision mode kept for backward-compatible config parsing."},
+    )
+    gap_remask_adv_warmup_ratio: Optional[float] = field(
+        default=None,
+        metadata={"help": "Legacy GAP remask advantage warmup ratio kept for backward-compatible config parsing."},
+    )
+    gap_remask_adv_max_candidates: Optional[int] = field(
+        default=None,
+        metadata={"help": "Legacy cap on GAP remask advantage candidates kept for backward-compatible config parsing."},
+    )
+    gap_curriculum_enable: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Legacy GAP curriculum flag kept for backward-compatible config parsing."},
+    )
+    gap_curriculum_warmup_ratio: Optional[float] = field(
+        default=None,
+        metadata={"help": "Legacy GAP curriculum warmup ratio kept for backward-compatible config parsing."},
+    )
+    gap_curriculum_min_coupling: Optional[float] = field(
+        default=None,
+        metadata={"help": "Legacy GAP curriculum minimum coupling kept for backward-compatible config parsing."},
+    )
+    gap_grpo_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Loss weight applied to the GAP remask GRPO objective."},
+    )
+    gap_grpo_num_samples: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of remask action samples drawn per state for GAP GRPO."},
+    )
+    gap_grpo_num_parents: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of parent rollouts sampled per state before sampling remask-action branches for GAP GRPO."},
+    )
+    gap_grpo_action_granularity: Optional[str] = field(
+        default=None,
+        metadata={"help": "Action space used by GAP GRPO, such as threshold, block_topk, or rollback_depth."},
+    )
+    gap_grpo_min_visible_blocks: Optional[int] = field(
+        default=None,
+        metadata={"help": "Minimum number of generated answer blocks before GAP GRPO may start rollback/remask branching."},
+    )
+    gap_grpo_fixed_visible_blocks: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Whether GAP GRPO should keep the visible prefix length fixed when sampling same-state parent branches."},
+    )
+    gap_grpo_candidate_window_blocks: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of generated answer blocks exposed as rollback candidates for GAP GRPO branching."},
+    )
+    gap_grpo_anchor_bias_power: Optional[float] = field(
+        default=None,
+        metadata={"help": "Power-law bias applied when sampling GAP GRPO anchors. Values > 1.0 bias anchors earlier in the answer."},
+    )
+    gap_grpo_diverse_rollbacks: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Whether GAP GRPO should spread rollback branches across the candidate window instead of only taking the top-salience blocks."},
+    )
+    gap_grpo_clip_eps: Optional[float] = field(
+        default=None,
+        metadata={"help": "Clipping epsilon used by the PPO-style GAP GRPO objective."},
+    )
+    gap_grpo_entropy_coef: Optional[float] = field(
+        default=None,
+        metadata={"help": "Entropy regularization coefficient used by the GAP GRPO objective."},
+    )
+    gap_grpo_remask_penalty: Optional[float] = field(
+        default=None,
+        metadata={"help": "Penalty coefficient applied to remask rate inside the GAP GRPO reward."},
+    )
+    gap_grpo_advantage_eps: Optional[float] = field(
+        default=None,
+        metadata={"help": "Numerical stabilizer used when normalizing GAP GRPO rewards into advantages."},
+    )
+    gap_grpo_value_loss_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Loss weight for the GAP GRPO diffusion value head."},
+    )
+    gap_grpo_value_baseline_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Blend weight for using the GAP GRPO value head as an advantage baseline."},
+    )
+    gap_grpo_use_baseline_branch: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Whether GAP GRPO should include a no-remask baseline branch when computing reward gains and debug outputs."},
+    )
+    gap_grpo_sample_prob_eps: Optional[float] = field(
+        default=None,
+        metadata={"help": "Probability clamp used before sampling GAP GRPO Bernoulli remask actions."},
+    )
+    gap_grpo_dense_reward_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Weight applied to the dense future-diffusion shaping reward inside GAP GRPO."},
+    )
+    gap_grpo_terminal_reward_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Weight applied to the terminal final-answer correctness reward inside GAP GRPO."},
+    )
+    gap_grpo_format_reward_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Weight applied to the terminal output-format reward inside GAP GRPO."},
+    )
+    gap_grpo_mixed_terminal_filter: Optional[bool] = field(
+        default=None,
+        metadata={"help": "If enabled, update GAP GRPO only on groups with both correct and incorrect terminal branches."},
+    )
+    gap_grpo_correct_threshold: Optional[float] = field(
+        default=None,
+        metadata={"help": "Terminal reward threshold used to count a GAP GRPO branch as correct for mixed-group filtering."},
+    )
+    gap_grpo_min_correct_count: Optional[int] = field(
+        default=None,
+        metadata={"help": "Minimum number of correct terminal branches required for a GAP GRPO group to be kept."},
+    )
+    gap_grpo_max_correct_count: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum number of correct terminal branches allowed for a GAP GRPO group. Negative means branch_count - 1."},
+    )
+    gap_grpo_rollout_temperature: Optional[float] = field(
+        default=None,
+        metadata={"help": "Temperature for stochastic sampling during GAP GRPO terminal rollouts. 0 = greedy argmax."},
+    )
+    gap_grpo_initial_rollout_temperature: Optional[float] = field(
+        default=None,
+        metadata={"help": "Temperature for stochastic sampling while building the initial GAP GRPO generated window. 0 = greedy argmax."},
+    )
+    gap_grpo_rollout_top_k: Optional[int] = field(
+        default=None,
+        metadata={"help": "Top-k truncation used for stochastic GAP GRPO proposal sampling. 0 disables top-k truncation."},
+    )
+    gap_rollback_max_blocks: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum rollback depth in answer blocks considered by rollback-depth GAP GRPO."},
+    )
+    gap_rollback_age_threshold_slope: Optional[float] = field(
+        default=None,
+        metadata={"help": "Slope controlling how rollback eligibility changes with block age for rollback-depth GAP GRPO."},
+    )
+    gap_rollback_token_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Per-token rollback cost used when scoring rollback-depth GAP GRPO actions."},
+    )
+    gap_rollback_depth_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Additional cost applied to deeper rollback actions in rollback-depth GAP GRPO."},
+    )
+    gap_rollback_churn_cost: Optional[float] = field(
+        default=None,
+        metadata={"help": "Penalty applied to rollback actions that cause excessive remask churn."},
+    )
+    gap_grpo_rollout_top_p: Optional[float] = field(
+        default=None,
+        metadata={"help": "Top-p truncation used for stochastic GAP GRPO proposal sampling. 1.0 disables top-p truncation."},
+    )
+    gap_grpo_terminal_rollout_strategy: Optional[Literal["sequential", "low_confidence_static", "low_confidence_dynamic"]] = field(
+        default=None,
+        metadata={"help": "Reveal strategy used only for terminal GAP GRPO rollouts after the teacher-forced frontier state is prepared."},
+    )
+    gap_grpo_terminal_rollout_scope: Optional[Literal["all", "frontier_block"]] = field(
+        default=None,
+        metadata={"help": "Reveal scope used only for terminal GAP GRPO rollouts after the teacher-forced frontier state is prepared."},
+    )
+    gap_grpo_kl_coef: Optional[float] = field(
+        default=None,
+        metadata={"help": "Coefficient of the reference-policy KL penalty applied during GAP GRPO training."},
+    )
+    gap_grpo_ref_model_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "Reference model path used to compute the GAP GRPO KL anchor."},
+    )
+    gap_grpo_sft_ce_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Weight of the clean supervised causal cross-entropy anchor used alongside GAP GRPO."},
+    )
+    gap_grpo_branch_debug_interval: Optional[int] = field(
+        default=None,
+        metadata={"help": "Print a compact GAP GRPO branch snapshot every N optimizer steps on rank 0. Disabled when unset or <= 0."},
+    )
+    gap_grpo_branch_debug_once: Optional[bool] = field(
+        default=None,
+        metadata={"help": "When enabled, print only the first GAP GRPO branch debug snapshot."},
+    )
+    gap_grpo_branch_debug_max_examples: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum number of batch examples included in each GAP GRPO branch debug snapshot."},
+    )
+    gap_grpo_branch_debug_max_branches: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum number of sampled branches shown per example in each GAP GRPO debug snapshot."},
+    )
+    gap_grpo_branch_debug_max_chars: Optional[int] = field(
+        default=None,
+        metadata={"help": "Maximum number of characters kept per decoded text in GAP GRPO branch debug snapshots."},
+    )
 
     def __post_init__(self):
         if self.model_name_or_path is None:

@@ -101,6 +101,8 @@ def _setup_freeze_tuning(
 
         if re.search(r"\.\d+\.", name) is None:
             non_hidden_modules.add(name.split(".")[-2])  # remove weight/bias
+        else:
+            non_hidden_modules.add(name.split(".")[0])
 
     trainable_layers = []
     for module_name in finetuning_args.freeze_trainable_modules:

@@ -173,6 +173,7 @@ cache/
 config/
 saves/
 output/
+outputs/
 wandb/
 swanlog/
 generated_predictions.jsonl
@@ -183,3 +184,22 @@ Models/
 checkpoint/
 run/
 assets/
+*.jsonl
+*.json
+*.txt
+vendor/
+JetEngine/
+.codex
+*.vsix
+*.pdf
+artifacts/html/
+
+# SDAR runtime artifacts
+runs/
+logs/
+checkpoint/
+training/local_data/
+training/smoke_ckpt/
+training/tune_ckpt/
+*.out
+*.err

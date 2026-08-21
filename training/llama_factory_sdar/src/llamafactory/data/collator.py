@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -241,7 +242,26 @@ class SFTDataCollatorWith4DAttentionMask(MultiModalDataCollatorForSeq2Seq):
     compute_dtype: "torch.dtype" = torch.float32
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, "torch.Tensor"]:
+        debug_markers = os.getenv("SDAR_GAP_COARSE_MARKERS", "").strip().lower() in {"1", "true", "yes", "on"}
+        debug_rank0 = os.getenv("RANK", "0") == "0"
+        debug_count = int(getattr(self, "_gap_debug_collator_count", 0))
+        if debug_markers and debug_rank0 and debug_count < 4:
+            print(
+                f"[GAP collator coarse] call={debug_count} entering_collator features={len(features)}",
+                flush=True,
+            )
         features = super().__call__(features)
+        if debug_markers and debug_rank0 and debug_count < 4:
+            input_ids = features.get("input_ids")
+            labels = features.get("labels")
+            print(
+                "[GAP collator coarse] "
+                f"call={debug_count} finished_collator "
+                f"input_shape={tuple(input_ids.shape) if torch.is_tensor(input_ids) else None} "
+                f"label_tokens={int((labels != IGNORE_INDEX).sum().item()) if torch.is_tensor(labels) else -1}",
+                flush=True,
+            )
+        self._gap_debug_collator_count = debug_count + 1
         if self.block_diag_attn and self.attn_implementation != "flash_attention_2":
             features["attention_mask"] = prepare_4d_attention_mask(features["attention_mask"], self.compute_dtype)
 

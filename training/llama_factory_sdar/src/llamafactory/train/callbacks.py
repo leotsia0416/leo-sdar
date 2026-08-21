@@ -170,6 +170,211 @@ class PissaConvertCallback(TrainerCallback):
                 setattr(model.peft_config["default"], "init_lora_weights", init_lora_weights)
 
 
+class GapRemaskThresholdSchedulerCallback(TrainerCallback):
+    r"""Update GAP remask threshold during training based on progress."""
+
+    def __init__(self, schedule: list[tuple[float, float]]) -> None:
+        if not schedule:
+            raise ValueError("GapRemaskThresholdSchedulerCallback requires a non-empty schedule.")
+
+        self.schedule = sorted(schedule, key=lambda item: item[0])
+        self._last_threshold: Optional[float] = None
+
+    @staticmethod
+    def from_env() -> Optional["GapRemaskThresholdSchedulerCallback"]:
+        raw_schedule = os.getenv("SDAR_GAP_REMASK_THRESHOLD_SCHEDULE", "").strip()
+        if not raw_schedule:
+            return None
+
+        schedule: list[tuple[float, float]] = []
+        for entry in raw_schedule.split(","):
+            item = entry.strip()
+            if not item:
+                continue
+
+            if ":" not in item:
+                raise ValueError(
+                    "Invalid SDAR_GAP_REMASK_THRESHOLD_SCHEDULE entry "
+                    f"{item!r}; expected progress:threshold pairs."
+                )
+
+            progress_str, threshold_str = item.split(":", 1)
+            progress = float(progress_str)
+            threshold = float(threshold_str)
+            if not (0.0 <= progress <= 1.0):
+                raise ValueError(f"Schedule progress must be in [0, 1], got {progress}.")
+            if not (0.0 <= threshold <= 1.0):
+                raise ValueError(f"Schedule threshold must be in [0, 1], got {threshold}.")
+            schedule.append((progress, threshold))
+
+        if not schedule:
+            return None
+
+        logger.info_rank0(f"Enabled GAP remask threshold schedule: {raw_schedule}")
+        return GapRemaskThresholdSchedulerCallback(schedule)
+
+    def _resolve_configs(self, model: Any) -> list[Any]:
+        pending = [model]
+        seen: set[int] = set()
+        configs: list[Any] = []
+
+        while pending:
+            current = pending.pop()
+            if current is None or id(current) in seen:
+                continue
+
+            seen.add(id(current))
+            config = getattr(current, "config", None)
+            if config is not None and all(id(existing) != id(config) for existing in configs):
+                configs.append(config)
+
+            for attr in ("module", "model", "pretrained_model"):
+                nested = getattr(current, attr, None)
+                if nested is not None and id(nested) not in seen:
+                    pending.append(nested)
+
+        return configs
+
+    def _threshold_for_progress(self, progress: float) -> float:
+        threshold = self.schedule[0][1]
+        for start_progress, start_threshold in self.schedule:
+            if progress + 1e-12 >= start_progress:
+                threshold = start_threshold
+            else:
+                break
+        return threshold
+
+    def _apply_threshold(self, model: Any, state: "TrainerState") -> None:
+        max_steps = max(int(state.max_steps), 1)
+        progress = min(max(float(state.global_step) / float(max_steps), 0.0), 1.0)
+        threshold = self._threshold_for_progress(progress)
+
+        if self._last_threshold is not None and abs(self._last_threshold - threshold) < 1e-12:
+            return
+
+        for config in self._resolve_configs(model):
+            setattr(config, "gap_remask_threshold", threshold)
+
+        self._last_threshold = threshold
+        logger.info_rank0(
+            "Set GAP remask threshold to "
+            f"{threshold:.3f} at step {state.global_step}/{state.max_steps} (progress={progress:.3f})."
+        )
+
+    @override
+    def on_train_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
+        self._apply_threshold(kwargs.get("model"), state)
+
+    @override
+    def on_step_end(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
+        self._apply_threshold(kwargs.get("model"), state)
+
+
+class GapConfigValueSchedulerCallback(TrainerCallback):
+    r"""Schedule an arbitrary GAP config value based on training progress.
+
+    Reads ``SDAR_GAP_{KEY}_SCHEDULE`` from the environment where ``KEY`` is
+    the upper-cased version of *config_key*.  The format is identical to the
+    threshold schedule: ``progress:value,...``
+    """
+
+    def __init__(self, config_key: str, schedule: list[tuple[float, float]]) -> None:
+        if not schedule:
+            raise ValueError(f"GapConfigValueSchedulerCallback({config_key}) requires a non-empty schedule.")
+
+        self.config_key = config_key
+        self.schedule = sorted(schedule, key=lambda item: item[0])
+        self._last_value: Optional[float] = None
+
+    @staticmethod
+    def from_env(config_key: str) -> Optional["GapConfigValueSchedulerCallback"]:
+        env_name = f"SDAR_{config_key.upper()}_SCHEDULE"
+        raw_schedule = os.getenv(env_name, "").strip()
+        if not raw_schedule:
+            return None
+
+        schedule: list[tuple[float, float]] = []
+        for entry in raw_schedule.split(","):
+            item = entry.strip()
+            if not item:
+                continue
+
+            if ":" not in item:
+                raise ValueError(
+                    f"Invalid {env_name} entry "
+                    f"{item!r}; expected progress:value pairs."
+                )
+
+            progress_str, value_str = item.split(":", 1)
+            progress = float(progress_str)
+            value = float(value_str)
+            if not (0.0 <= progress <= 1.0):
+                raise ValueError(f"Schedule progress must be in [0, 1], got {progress}.")
+            schedule.append((progress, value))
+
+        if not schedule:
+            return None
+
+        logger.info_rank0(f"Enabled {config_key} schedule: {raw_schedule}")
+        return GapConfigValueSchedulerCallback(config_key, schedule)
+
+    def _resolve_configs(self, model: Any) -> list[Any]:
+        pending = [model]
+        seen: set[int] = set()
+        configs: list[Any] = []
+
+        while pending:
+            current = pending.pop()
+            if current is None or id(current) in seen:
+                continue
+
+            seen.add(id(current))
+            config = getattr(current, "config", None)
+            if config is not None and all(id(existing) != id(config) for existing in configs):
+                configs.append(config)
+
+            for attr in ("module", "model", "pretrained_model"):
+                nested = getattr(current, attr, None)
+                if nested is not None and id(nested) not in seen:
+                    pending.append(nested)
+
+        return configs
+
+    def _value_for_progress(self, progress: float) -> float:
+        value = self.schedule[0][1]
+        for start_progress, start_value in self.schedule:
+            if progress + 1e-12 >= start_progress:
+                value = start_value
+            else:
+                break
+        return value
+
+    def _apply_value(self, model: Any, state: "TrainerState") -> None:
+        max_steps = max(int(state.max_steps), 1)
+        progress = min(max(float(state.global_step) / float(max_steps), 0.0), 1.0)
+        value = self._value_for_progress(progress)
+
+        if self._last_value is not None and abs(self._last_value - value) < 1e-12:
+            return
+
+        for config in self._resolve_configs(model):
+            setattr(config, self.config_key, value)
+
+        self._last_value = value
+        logger.info_rank0(
+            f"Set {self.config_key} to "
+            f"{value:.4f} at step {state.global_step}/{state.max_steps} (progress={progress:.3f})."
+        )
+
+    @override
+    def on_train_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
+        self._apply_value(kwargs.get("model"), state)
+
+    @override
+    def on_step_end(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
+        self._apply_value(kwargs.get("model"), state)
+
+
 class LogCallback(TrainerCallback):
     r"""A callback for logging training and evaluation status."""
 
@@ -224,6 +429,92 @@ class LogCallback(TrainerCallback):
             self.thread_pool.shutdown(wait=True)
             self.thread_pool = None
 
+    @staticmethod
+    def _unwrap_model(model: Any) -> Any:
+        while hasattr(model, "module"):
+            model = model.module
+        return model
+
+    def _configure_gap_branch_debug(self, state: "TrainerState", model: Any) -> None:
+        raw_model = self._unwrap_model(model)
+        config = getattr(raw_model, "config", None)
+        if config is None or not hasattr(raw_model, "_gap_collect_branch_debug"):
+            return
+
+        interval = int(getattr(config, "gap_grpo_branch_debug_interval", 0) or 0)
+        debug_once = bool(getattr(config, "gap_grpo_branch_debug_once", False))
+        already_emitted = bool(getattr(raw_model, "_gap_branch_debug_emitted", False))
+        should_collect = bool(
+            interval > 0
+            and state.is_world_process_zero
+            and ((state.global_step + 1) % interval == 0)
+            and not (debug_once and already_emitted)
+        )
+        raw_model._gap_collect_branch_debug = should_collect
+        if not should_collect:
+            raw_model._last_branch_debug = None
+
+    def _emit_gap_branch_debug(self, state: "TrainerState", model: Any) -> None:
+        raw_model = self._unwrap_model(model)
+        snapshot = getattr(raw_model, "_last_branch_debug", None)
+        if not snapshot or not state.is_world_process_zero:
+            return
+
+        lines = [f"[GAP branch debug] step={state.global_step}"]
+        candidate_count_mean = snapshot.get("candidate_count_mean")
+        if candidate_count_mean is not None:
+            lines[0] += f" candidate_tokens~{candidate_count_mean:.2f}"
+        sampled_mask_rate = snapshot.get("sampled_remaining_mask_rate")
+        sampled_mask_rate_max = snapshot.get("sampled_remaining_mask_rate_max")
+        baseline_mask_rate = snapshot.get("baseline_remaining_mask_rate")
+        if sampled_mask_rate is not None:
+            lines[0] += f" sampled_mask_remain~{sampled_mask_rate:.4f}"
+        if sampled_mask_rate_max is not None:
+            lines[0] += f" sampled_mask_remain_max~{sampled_mask_rate_max:.4f}"
+        if baseline_mask_rate is not None:
+            lines[0] += f" baseline_mask_remain~{baseline_mask_rate:.4f}"
+
+        has_baseline = bool(snapshot.get("has_baseline", False))
+        for example in snapshot.get("examples", []):
+            if has_baseline:
+                lines.append(
+                    "  "
+                    f"ex{example['example_idx']} baseline[r={example['baseline_reward']:.3f}, term={example['baseline_terminal_reward']:.3f}] "
+                    f"mask_remain={example.get('baseline_remaining_mask_rate', 0.0):.4f} "
+                    f"stop={example.get('baseline_stop_hit')} cap={example.get('baseline_length_cap_hit')} "
+                    f"unique={example['unique_branch_texts']}"
+                )
+            else:
+                lines.append(
+                    "  "
+                    f"ex{example['example_idx']} branch_only unique={example['unique_branch_texts']}"
+                )
+            lines.append(
+                "    "
+                f"seg prompt={example.get('prompt_length')} answer_tokens={example.get('answer_token_count')} "
+                f"shared_visible={example.get('shared_visible_answer_tokens')} "
+                f"shared_full_blocks={example.get('shared_visible_full_blocks')} "
+                f"frontier_block={example.get('frontier_answer_block')}"
+            )
+            lines.append(f"    shared_prefix: {example.get('shared_prefix_text', '')}")
+            lines.append(f"    gold: {example['gold']}")
+            if has_baseline:
+                lines.append(f"    base: {example['baseline_text']}")
+            for branch in example.get("branches", []):
+                lines.append(
+                    "    "
+                    f"b{branch['branch_idx']}: reward={branch['reward']:.3f} gain={branch['gain']:+.3f} "
+                    f"term={branch['terminal_reward']:.3f} remask={branch['remask_tokens']} "
+                    f"blk={branch.get('remask_block_span', '')} ans_off={branch.get('remask_answer_offset_span', '')} "
+                    f"rate={branch['remask_rate']:.3f} mask_remain={branch.get('remaining_mask_rate', 0.0):.4f} "
+                    f"stop={branch.get('stop_hit')} cap={branch.get('length_cap_hit')} "
+                    f"text={branch['text']}"
+                )
+
+        logger.info_rank0("\n".join(lines))
+        raw_model._last_branch_debug = None
+        raw_model._gap_branch_debug_emitted = True
+
     @override
     def on_init_end(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
         if (
@@ -256,6 +547,18 @@ class LogCallback(TrainerCallback):
         if self.aborted:
             control.should_epoch_stop = True
             control.should_training_stop = True
+
+        model = kwargs.get("model")
+        if model is not None:
+            self._emit_gap_branch_debug(state, model)
+
+    @override
+    def on_step_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
+        model = kwargs.get("model")
+        if model is not None:
+            self._configure_gap_branch_debug(state, model)
+            raw_model = self._unwrap_model(model)
+            setattr(raw_model, "_gap_debug_global_step", int(state.global_step))
 
     @override
     def on_evaluate(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):

@@ -63,6 +63,7 @@ class LMDeploywithChatTemplate(BaseModel):
         dllm_unmasking_strategy = added_model_kwargs.pop("dllm_unmasking_strategy")
         dllm_confidence_threshold = added_model_kwargs.pop("dllm_confidence_threshold", 0.9)
         max_prefill_token_num = added_model_kwargs.pop("max_prefill_token_num", 4096)
+        trust_remote_code = added_model_kwargs.pop("trust_remote_code", True)
         backend_config = PytorchEngineConfig(
             tp=tp,
             dtype=dtype,
@@ -75,7 +76,11 @@ class LMDeploywithChatTemplate(BaseModel):
         )
         self.logger.info('Backend Config of LMDeploy: ')
         self.logger.info(backend_config)
-        self.pipe = pipeline(path, backend_config=backend_config)
+        self.pipe = pipeline(
+            path,
+            backend_config=backend_config,
+            trust_remote_code=trust_remote_code,
+        )
 
     def _get_potential_stop_words(self, path: Optional[str]):
         from transformers import GenerationConfig
