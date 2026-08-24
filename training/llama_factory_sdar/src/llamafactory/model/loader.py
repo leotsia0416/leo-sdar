@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import inspect
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, TypedDict
 
 import torch
@@ -26,6 +29,7 @@ from transformers import (
     AutoProcessor,
     AutoTokenizer,
 )
+from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from trl import AutoModelForCausalLMWithValueHead
 
 from ..extras import logging
@@ -53,6 +57,64 @@ class TokenizerModule(TypedDict):
     processor: Optional["ProcessorMixin"]
 
 
+def _get_model_code_path(model_args: "ModelArguments") -> Optional[str]:
+    code_path = getattr(model_args, "model_code_path", None)
+    if not code_path:
+        return None
+
+    resolved = Path(code_path).expanduser().resolve()
+    if "checkpoint" in resolved.parts:
+        raise ValueError(f"Refusing to execute model code from a checkpoint directory: {resolved}")
+    if not (resolved / "modeling_sdar.py").is_file():
+        raise FileNotFoundError(f"model_code_path is missing modeling_sdar.py: {resolved}")
+    return str(resolved)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_canonical_model_class(config: "PretrainedConfig", model_args: "ModelArguments"):
+    code_path = _get_model_code_path(model_args)
+    if code_path is None:
+        return None
+    auto_map = getattr(config, "auto_map", None) or {}
+    class_ref = auto_map.get("AutoModelForCausalLM")
+    if not isinstance(class_ref, str) or "." not in class_ref:
+        raise ValueError(f"Canonical config does not define AutoModelForCausalLM in auto_map: {code_path}")
+    model_class = get_class_from_dynamic_module(class_ref, code_path, local_files_only=True)
+    expected_source = Path(code_path) / "modeling_sdar.py"
+    loaded_source = Path(inspect.getfile(model_class)).resolve()
+    if _sha256(loaded_source) != _sha256(expected_source):
+        raise RuntimeError(
+            "Refusing to load weights because the cached model class differs from canonical code: "
+            f"loaded={loaded_source}, expected={expected_source}"
+        )
+    return model_class
+
+
+def _verify_canonical_model_code(model: "PreTrainedModel", model_args: "ModelArguments") -> None:
+    code_path = _get_model_code_path(model_args)
+    if code_path is None:
+        return
+    expected_source = Path(code_path) / "modeling_sdar.py"
+    loaded_source = Path(inspect.getfile(model.__class__)).resolve()
+    expected_hash = _sha256(expected_source)
+    loaded_hash = _sha256(loaded_source)
+    if loaded_hash != expected_hash:
+        raise RuntimeError(
+            "Loaded SDAR model code does not match the canonical source: "
+            f"loaded={loaded_source} ({loaded_hash}), expected={expected_source} ({expected_hash})"
+        )
+    logger.info_rank0(f"Canonical model code: {expected_source} (sha256={expected_hash})")
+    logger.info_rank0(f"Loaded model code cache: {loaded_source}")
+    logger.info_rank0(f"Model weights source: {model_args.model_name_or_path}")
+
+
 def _get_init_kwargs(model_args: "ModelArguments") -> dict[str, Any]:
     r"""Get arguments to load config/tokenizer/model.
 
@@ -74,9 +136,10 @@ def load_tokenizer(model_args: "ModelArguments") -> "TokenizerModule":
     Note: including inplace operation of model_args.
     """
     init_kwargs = _get_init_kwargs(model_args)
+    tokenizer_source = _get_model_code_path(model_args) or model_args.model_name_or_path
     try:
         tokenizer = AutoTokenizer.from_pretrained(
-            model_args.model_name_or_path,
+            tokenizer_source,
             use_fast=model_args.use_fast_tokenizer,
             split_special_tokens=model_args.split_special_tokens,
             padding_side="right",
@@ -84,7 +147,7 @@ def load_tokenizer(model_args: "ModelArguments") -> "TokenizerModule":
         )
     except ValueError:  # try another one
         tokenizer = AutoTokenizer.from_pretrained(
-            model_args.model_name_or_path,
+            tokenizer_source,
             use_fast=not model_args.use_fast_tokenizer,
             padding_side="right",
             **init_kwargs,
@@ -96,13 +159,13 @@ def load_tokenizer(model_args: "ModelArguments") -> "TokenizerModule":
 
     try:
         processor = AutoProcessor.from_pretrained(
-            model_args.model_name_or_path,
+            tokenizer_source,
             use_fast=model_args.use_fast_tokenizer,
             **init_kwargs,
         )
     except ValueError:  # try another one
         processor = AutoProcessor.from_pretrained(
-            model_args.model_name_or_path,
+            tokenizer_source,
             use_fast=not model_args.use_fast_tokenizer,
             **init_kwargs,
         )
@@ -125,7 +188,8 @@ def load_tokenizer(model_args: "ModelArguments") -> "TokenizerModule":
 def load_config(model_args: "ModelArguments") -> "PretrainedConfig":
     r"""Load model config."""
     init_kwargs = _get_init_kwargs(model_args)
-    return AutoConfig.from_pretrained(model_args.model_name_or_path, **init_kwargs)
+    config_source = _get_model_code_path(model_args) or model_args.model_name_or_path
+    return AutoConfig.from_pretrained(config_source, **init_kwargs)
 
 
 def load_model(
@@ -156,7 +220,10 @@ def load_model(
         if model_args.mixture_of_depths == "load":
             model = load_mod_pretrained_model(**init_kwargs)
         else:
-            if type(config) in AutoModelForImageTextToText._model_mapping.keys():  # image-text
+            canonical_model_class = _load_canonical_model_class(config, model_args)
+            if canonical_model_class is not None:
+                load_class = canonical_model_class
+            elif type(config) in AutoModelForImageTextToText._model_mapping.keys():  # image-text
                 load_class = AutoModelForImageTextToText
             elif type(config) in AutoModelForVision2Seq._model_mapping.keys():  # image-text
                 load_class = AutoModelForVision2Seq
@@ -168,9 +235,18 @@ def load_model(
                 load_class = AutoModelForCausalLM
 
             if model_args.train_from_scratch:
-                model = load_class.from_config(config, trust_remote_code=model_args.trust_remote_code)
+                if canonical_model_class is not None:
+                    model = load_class(config)
+                else:
+                    model = load_class.from_config(config, trust_remote_code=model_args.trust_remote_code)
             else:
-                model = load_class.from_pretrained(**init_kwargs)
+                if canonical_model_class is not None:
+                    canonical_init_kwargs = {
+                        key: value for key, value in init_kwargs.items() if key != "trust_remote_code"
+                    }
+                    model = load_class.from_pretrained(**canonical_init_kwargs)
+                else:
+                    model = load_class.from_pretrained(**init_kwargs)
                 if getattr(model.config, "model_type", None) == "qwen2_5_omni":
                     model = model.thinker  # use part of Omni model
 
@@ -178,6 +254,7 @@ def load_model(
             model = convert_pretrained_model_to_mod(model, config, model_args)
 
     if not lazy_load:
+        _verify_canonical_model_code(model, model_args)
         patch_model(model, tokenizer, model_args, is_trainable, add_valuehead)
         register_autoclass(config, model, tokenizer)
 

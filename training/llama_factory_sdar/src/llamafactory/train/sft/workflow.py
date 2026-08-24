@@ -15,7 +15,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+import shutil
 from typing import TYPE_CHECKING, Optional
+
+from transformers import TrainerCallback
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 
 from ...data import SFTDataCollatorWith4DAttentionMask, get_dataset, get_template_and_fix_tokenizer
 from ...extras.constants import IGNORE_INDEX
@@ -37,6 +42,50 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+_WEIGHT_FILENAMES = {
+    "adapter_model.bin",
+    "adapter_model.safetensors",
+    "model.safetensors",
+    "model.safetensors.index.json",
+    "pytorch_model.bin",
+    "pytorch_model.bin.index.json",
+}
+
+
+def _is_weight_artifact(path: Path) -> bool:
+    name = path.name
+    return name in _WEIGHT_FILENAMES or (
+        name.startswith("model-") and name.endswith(".safetensors")
+    ) or (
+        name.startswith("pytorch_model-") and name.endswith(".bin")
+    )
+
+
+def _prune_to_weights_only(checkpoint_dir: Path) -> None:
+    """Remove copied code and training state from one completed checkpoint."""
+    if not checkpoint_dir.is_dir() or not checkpoint_dir.name.startswith(f"{PREFIX_CHECKPOINT_DIR}-"):
+        raise ValueError(f"Refusing to prune a non-checkpoint directory: {checkpoint_dir}")
+
+    for child in checkpoint_dir.iterdir():
+        if child.is_file() and _is_weight_artifact(child):
+            continue
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+class WeightsOnlyCheckpointCallback(TrainerCallback):
+    """Keep checkpoint directories as tensor sources, never runtime snapshots."""
+
+    def on_save(self, args, state, control, **kwargs):
+        if args.should_save:
+            checkpoint_dir = Path(args.output_dir) / f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"
+            _prune_to_weights_only(checkpoint_dir)
+            logger.info_rank0(f"Pruned checkpoint to weight tensors only: {checkpoint_dir}")
+        return control
+
+
 def run_sft(
     model_args: "ModelArguments",
     data_args: "DataArguments",
@@ -45,6 +94,16 @@ def run_sft(
     generating_args: "GeneratingArguments",
     callbacks: Optional[list["TrainerCallback"]] = None,
 ):
+    if training_args.resume_from_checkpoint:
+        raise ValueError(
+            "Full training-state resume is disabled for SDAR. Set model_name_or_path to the desired "
+            "weights checkpoint; the canonical model code and a fresh optimizer will be used."
+        )
+    # Checkpoints are model snapshots only. Optimizer, scheduler, scaler and RNG
+    # state used to dominate disk usage and also encouraged checkpoints to be
+    # treated as executable training runtimes.
+    training_args.save_only_model = True
+
     tokenizer_module = load_tokenizer(model_args)
     tokenizer = tokenizer_module["tokenizer"]
     template = get_template_and_fix_tokenizer(tokenizer, data_args)
@@ -79,12 +138,14 @@ def run_sft(
     gen_kwargs["pad_token_id"] = tokenizer.pad_token_id
 
     # Initialize our Trainer
+    checkpoint_callbacks = list(callbacks or [])
+    checkpoint_callbacks.append(WeightsOnlyCheckpointCallback())
     trainer = CustomSeq2SeqTrainer(
         model=model,
         args=training_args,
         finetuning_args=finetuning_args,
         data_collator=data_collator,
-        callbacks=callbacks,
+        callbacks=checkpoint_callbacks,
         gen_kwargs=gen_kwargs,
         **dataset_module,
         **tokenizer_module,
@@ -93,8 +154,12 @@ def run_sft(
 
     # Training
     if training_args.do_train:
-        train_result = trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
-        trainer.save_model()
+        train_result = trainer.train(resume_from_checkpoint=None)
+        final_checkpoint = Path(training_args.output_dir) / f"{PREFIX_CHECKPOINT_DIR}-{trainer.state.global_step}"
+        if training_args.should_save and not final_checkpoint.is_dir():
+            trainer.save_model(str(final_checkpoint))
+            _prune_to_weights_only(final_checkpoint)
+            logger.info_rank0(f"Saved final weight tensors: {final_checkpoint}")
         if finetuning_args.include_effective_tokens_per_second:
             train_result.metrics["effective_tokens_per_sec"] = calculate_tps(
                 dataset_module["train_dataset"], train_result.metrics, stage="sft"
@@ -102,6 +167,9 @@ def run_sft(
 
         trainer.log_metrics("train", train_result.metrics)
         trainer.save_metrics("train", train_result.metrics)
+        # This lightweight JSON is used for plots and scalar history only. It
+        # does not contain optimizer, scheduler, scaler, RNG, model code or
+        # model tensors and cannot resume training.
         trainer.save_state()
         if trainer.is_world_process_zero() and finetuning_args.plot_loss:
             keys = ["loss"]

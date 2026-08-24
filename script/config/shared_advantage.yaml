@@ -1,0 +1,9 @@
+# Route 1: denoising and remasking share one normalized advantage.
+extends: training_advantage.yaml
+route: shared_advantage
+
+gap_grpo_advantage_mode: shared
+gap_grpo_use_baseline_branch: false
+
+run_name: sdar_1p7b_shared_advantage
+output_dir: ${REPO_ROOT}/checkpoint/training_shared_advantage_%j

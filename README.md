@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/SDAR_doc_head.png" style="max-width:75%; height:auto;">
-</p>
-
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](./LICENSE) [![Website: SDAR](https://img.shields.io/badge/Website-SDAR-blue)](https://jetastra.github.io/SDAR/) [![HuggingFace: Models](https://img.shields.io/badge/HuggingFace-Models-yellow)](https://huggingface.co/collections/JetLM/sdar-689b1b6d392a4eeb2664f8ff) [![Technical Report: Arxiv](https://img.shields.io/badge/Technical%20Report-Arxiv-red)](https://arxiv.org/abs/2510.06303)
@@ -46,10 +42,89 @@ Highlights:
 
 ## ⚙️ Usage
 
+### Environment Setup
+
+This fork provides a reproducible one-command setup for the SDAR training
+stack. From a fresh Linux x86-64 server with Python 3.9 or newer:
+
+```bash
+git clone https://github.com/leotsia0416/leo-sdar.git
+cd leo-sdar
+python3 setup.py
+```
+
+The first setup needs internet access and enough disk space for the locked
+Python environment, the approximately 3.8 GB base model, and the generated
+training dataset. An NVIDIA driver compatible with the pinned CUDA 12.8
+PyTorch runtime is required for training. Setup may run on a login node without
+a visible GPU; in that case the GPU smoke check is deferred until a GPU node is
+used.
+
+The setup script bootstraps a pinned `uv`, creates `.venv-sdar` with Python
+3.11.15, installs the complete locked dependency graph, and verifies CUDA,
+PyTorch, Transformers, FlashAttention, and every training route. Missing model
+weights/tokenizer files are downloaded from `JetLM/SDAR-1.7B-Chat`, and the
+7,500-example MATH training set is reconstructed from a pinned public dataset
+revision. Repository model Python files are never downloaded or overwritten.
+
+The main pinned versions are:
+
+| Component | Version |
+| --- | --- |
+| Python | 3.11.15 |
+| PyTorch | 2.8.0+cu128 |
+| Transformers | 4.52.4 |
+| FlashAttention | 2.8.3 |
+| DeepSpeed | 0.16.9 |
+
+See [environment/README.md](./environment/README.md) for the lock-file layout
+and environment maintenance instructions.
 
 ### Training
 
-For detailed instructions on how to fine-tune the model on your own dataset, please refer to the guide in the `training` directory: [**training/README.md**](./training/README.md).
+All new jobs enter through `script/training.sh`. Before submitting on a new
+cluster, edit its `#SBATCH` account, partition, GPU, time, and email directives.
+Submit from the repository root so relative log and environment paths resolve
+correctly.
+
+Three independent training routes share the same canonical Python
+implementation:
+
+| Route | Advantage behavior | Config |
+| --- | --- | --- |
+| `shared_advantage` | Denoising and remasking share one normalized advantage | `script/config/shared_advantage.yaml` |
+| `separate_advantage` | Denoising and remasking use separately computed advantages | `script/config/separate_advantage.yaml` |
+| `legacy` | Preserves the original fixed-threshold behavior | `script/config/legacy.yaml` |
+
+```bash
+sbatch script/training.sh shared_advantage
+sbatch script/training.sh separate_advantage
+sbatch script/training.sh legacy
+```
+
+Route YAML files use `extends`, so common optimizer, rollout, dataset, and
+checkpoint settings remain in one base config. Override a value without editing
+the YAML:
+
+```bash
+sbatch script/training.sh separate_advantage \
+  --set learning_rate=1.0e-6 \
+  --set gap_grpo_num_samples=4
+```
+
+Initialize from an existing checkpoint's tensors with a fresh optimizer:
+
+```bash
+sbatch script/training.sh separate_advantage \
+  --weights checkpoint/old-run/checkpoint-100
+```
+
+Executable model code always comes from
+`training/model/SDAR-1.7B-Chat`. Checkpoint Python snapshots are never executed,
+full optimizer/scheduler/RNG resume is disabled, and checkpoint directories
+contain only model weight tensors and their index. Run metadata and metrics are
+stored separately. See [script/TRAINING.md](./script/TRAINING.md) for the
+complete launcher and safety rules.
 
 ### Inference
 

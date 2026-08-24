@@ -33,7 +33,16 @@ class BaseModelArguments:
     model_name_or_path: Optional[str] = field(
         default=None,
         metadata={
-            "help": "Path to the model weight or identifier from huggingface.co/models or modelscope.cn/models."
+            "help": "Path to model weights or an identifier from huggingface.co/models or modelscope.cn/models."
+        },
+    )
+    model_code_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Canonical local directory containing trusted model Python code. "
+                "When set, model_name_or_path supplies weights only."
+            )
         },
     )
     adapter_name_or_path: Optional[str] = field(
@@ -335,6 +344,14 @@ class BaseModelArguments:
         default=None,
         metadata={"help": "Whether GAP GRPO should include a no-remask baseline branch when computing reward gains and debug outputs."},
     )
+    gap_grpo_advantage_mode: Optional[Literal["shared", "separate"]] = field(
+        default=None,
+        metadata={"help": "Use one shared advantage for both actions, or separate denoising and KEEP-relative remasking advantages."},
+    )
+    gap_grpo_two_advantage: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Deprecated alias: true selects separate advantage mode and false selects shared mode."},
+    )
     gap_grpo_sample_prob_eps: Optional[float] = field(
         default=None,
         metadata={"help": "Probability clamp used before sampling GAP GRPO Bernoulli remask actions."},
@@ -423,6 +440,10 @@ class BaseModelArguments:
         default=None,
         metadata={"help": "Weight of the clean supervised causal cross-entropy anchor used alongside GAP GRPO."},
     )
+    gap_grpo_denoising_policy_weight: Optional[float] = field(
+        default=None,
+        metadata={"help": "Optional weight for the GAP GRPO denoising-policy objective."},
+    )
     gap_grpo_branch_debug_interval: Optional[int] = field(
         default=None,
         metadata={"help": "Print a compact GAP GRPO branch snapshot every N optimizer steps on rank 0. Disabled when unset or <= 0."},
@@ -442,6 +463,62 @@ class BaseModelArguments:
     gap_grpo_branch_debug_max_chars: Optional[int] = field(
         default=None,
         metadata={"help": "Maximum number of characters kept per decoded text in GAP GRPO branch debug snapshots."},
+    )
+    gap_vgr_enable: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Enable paper-faithful VGR. False preserves the legacy DRPO/GRPO path."},
+    )
+    gap_vgr_credit_mode: Optional[Literal["legacy", "paper_outcome", "paper_vgr"]] = field(
+        default=None,
+        metadata={"help": "Explicit revision-credit semantics; legacy never reinterprets old value-head options."},
+    )
+    gap_vgr_experiment_mode: Optional[Literal["outcome_single", "outcome_multi", "immediate_value_multi", "delayed_value_multi"]] = field(
+        default=None,
+        metadata={"help": "Controlled VGR experiment mode."},
+    )
+    gap_vgr_training_stage: Optional[Literal["joint", "value_only", "remask_only"]] = field(
+        default=None,
+        metadata={"help": "Train all VGR components jointly, only the state-value critic, or only the remask policy."},
+    )
+    gap_vgr_alpha_max: Optional[float] = field(default=None, metadata={"help": "Maximum delayed-value credit coefficient."})
+    gap_vgr_q0: Optional[int] = field(default=None, metadata={"help": "Optimizer step before which alpha is zero."})
+    gap_vgr_q1: Optional[int] = field(default=None, metadata={"help": "Optimizer step at which the linear alpha ramp saturates."})
+    gap_vgr_value_loss_weight: Optional[float] = field(default=None, metadata={"help": "Weight for VGR critic BCE L_v."})
+    gap_vgr_value_pos_weight_max: Optional[float] = field(
+        default=None,
+        metadata={"help": "Maximum dynamic positive-class weight for terminal-correct VGR critic states."},
+    )
+    gap_vgr_denoise_loss_weight: Optional[float] = field(default=None, metadata={"help": "Weight for outcome policy-gradient L_d."})
+    gap_vgr_revision_loss_weight: Optional[float] = field(default=None, metadata={"help": "Weight for revision-policy L_r."})
+    gap_vgr_revision_cost_weight: Optional[float] = field(default=None, metadata={"help": "Lambda multiplying normalized revision cost outside outcome normalization."})
+    gap_vgr_value_credit_scope: Optional[Literal["joint_action", "remask_only"]] = field(
+        default=None,
+        metadata={"help": "Whether alpha*A_v weights the full Bernoulli action or only executed remask bits."},
+    )
+    gap_vgr_value_pooling: Optional[Literal["mean_visible_answer"]] = field(
+        default=None,
+        metadata={"help": "Detached backbone pooling used by the state-value critic."},
+    )
+    gap_vgr_value_mlp_size: Optional[int] = field(default=None, metadata={"help": "Hidden width of the VGR state-value MLP."})
+    gap_vgr_max_critic_states_per_branch: Optional[int] = field(
+        default=None,
+        metadata={"help": "Uniform per-branch cap for online critic states."},
+    )
+    gap_vgr_critic_denoise_stride: Optional[int] = field(
+        default=None,
+        metadata={"help": "Store one online critic feature every N denoising checkpoints."},
+    )
+    gap_vgr_rollout_gen_length: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of answer tokens generated by each VGR terminal rollout."},
+    )
+    gap_vgr_max_policy_records_per_branch: Optional[int] = field(
+        default=None,
+        metadata={"help": "Uniform per-branch cap for full-backbone denoising-policy replay records. Zero keeps all records."},
+    )
+    gap_vgr_policy_replay_batch_size: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of VGR denoising-policy replay records evaluated in one backbone batch."},
     )
 
     def __post_init__(self):

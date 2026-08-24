@@ -1,0 +1,9 @@
+# Route 2: denoising and remasking receive separately computed advantages.
+extends: training_advantage.yaml
+route: separate_advantage
+
+gap_grpo_advantage_mode: separate
+gap_grpo_use_baseline_branch: true
+
+run_name: sdar_1p7b_separate_advantage
+output_dir: ${REPO_ROOT}/checkpoint/training_separate_advantage_%j

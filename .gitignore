@@ -122,6 +122,8 @@ celerybeat.pid
 # Environments
 .env
 .venv
+.venv-sdar/
+.bootstrap-uv/
 env/
 venv/
 ENV/
@@ -171,6 +173,8 @@ ms_cache/
 om_cache/
 cache/
 config/
+!script/config/
+!script/config/*.yaml
 saves/
 output/
 outputs/
@@ -187,6 +191,7 @@ assets/
 *.jsonl
 *.json
 *.txt
+!environment/requirements*.txt
 vendor/
 JetEngine/
 .codex

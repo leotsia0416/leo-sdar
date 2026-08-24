@@ -58,7 +58,7 @@ from transformers.utils import auto_docstring, can_return_tuple, is_torch_flex_a
 # Pre-register submodules to handle hyphenated directory names
 import importlib.util as _ilu, os as _os, sys as _sys
 _dir = _os.path.dirname(_os.path.abspath(__file__))
-for _n in ["configuration_sdar", "fused_linear_diffusion_cross_entropy", "gap_sdar_training"]:
+for _n in ["configuration_sdar", "fused_linear_diffusion_cross_entropy", "gap_sdar_training", "gap_vgr"]:
     _fqn = f"{__name__.rsplit(chr(46), 1)[0]}.{_n}" if chr(46) in (__name__ or "") else _n
     if _fqn not in _sys.modules:
         _sp = _ilu.spec_from_file_location(_fqn, _os.path.join(_dir, f"{_n}.py"))
@@ -74,6 +74,28 @@ from .gap_sdar_training import (
     get_num_transfer_tokens,
     select_policy_transfer_tokens,
     select_teacher_forced_rollout_tokens,
+)
+from .gap_vgr import (
+    apply_sampled_reference_kl,
+    GapDenoisingAction,
+    GapRevisionDecision,
+    GapRolloutTrace,
+    GapStateValueHead,
+    build_revision_segments,
+    delayed_value_advantages,
+    linear_gradient_surrogate,
+    paper_outcome_advantages,
+    revision_checkpoint_loss,
+    restore_sampled_token_support,
+    resolve_grpo_advantage_mode,
+    sample_factorized_bernoulli,
+    select_grpo_action_advantages,
+    tensor_scale_metrics,
+    uniformly_subsample_decisions,
+    uniformly_subsample_sequence,
+    validate_vgr_config,
+    validate_grpo_advantage_config,
+    vgr_alpha,
 )
 
 try:
@@ -138,6 +160,15 @@ def _gap_stderr(message: str) -> None:
         _os.write(2, (message + "\n").encode("utf-8", errors="replace"))
     except Exception:
         pass
+
+
+def _gap_finite_token_mean(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Pool in float32 and replace any non-finite components with zero."""
+    if hidden_states.numel() == 0:
+        return hidden_states.new_zeros(hidden_states.shape[-1], dtype=torch.float32)
+    return torch.nan_to_num(
+        hidden_states.float().mean(dim=0), nan=0.0, posinf=0.0, neginf=0.0
+    )
 
 
 def modify_padded_position_ids_2d(position_ids: torch.LongTensor) -> torch.LongTensor:
@@ -765,8 +796,24 @@ class SDARPreTrainedModel(PreTrainedModel):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.padding_idx is not None:
                 module.weight.data[module.padding_idx].zero_()
+        elif isinstance(module, nn.LayerNorm):
+            if module.elementwise_affine:
+                module.weight.data.fill_(1.0)
+                module.bias.data.zero_()
         elif isinstance(module, SDARRMSNorm):
             module.weight.data.fill_(1.0)
+        elif isinstance(module, GapRemaskHead):
+            # These direct parameters have no child module initializer. This
+            # branch is required when from_pretrained materializes missing GAP
+            # head weights from a meta-device model.
+            module.base_scale.data.fill_(1.0)
+            module.residual_scale.data.fill_(1.0)
+        elif isinstance(module, GapStateValueHead):
+            # Module.apply visits children first, so this restores the intended
+            # neutral P(correct)=0.5 critic after missing Linear weights were
+            # initialized by from_pretrained.
+            module.mlp[-1].weight.data.zero_()
+            module.mlp[-1].bias.data.zero_()
 
 
 class SDARRotaryEmbedding(nn.Module):
@@ -1150,13 +1197,24 @@ class GapRemaskHead(nn.Module):
         return features, low_conf
 
     def forward(self, hidden_states: torch.Tensor, lm_logits: Optional[torch.Tensor] = None) -> torch.Tensor:
-        residual_hidden = self.up_proj(hidden_states)
-        if lm_logits is not None:
-            conf_features, low_conf = self.build_confidence_features(lm_logits.float())
-            residual_hidden = residual_hidden + self.conf_proj(conf_features.to(hidden_states.dtype))
-            base_logit = self._score_to_logit(low_conf)
-        else:
-            base_logit = hidden_states.new_zeros(hidden_states.shape[:-1])
+        if lm_logits is None:
+            residual_logit = self.down_proj(F.gelu(self.up_proj(hidden_states))).squeeze(-1)
+            return self.residual_scale * residual_logit
+        conf_features, low_conf = self.build_confidence_features(lm_logits.float())
+        return self.forward_from_features(hidden_states, conf_features, low_conf)
+
+    def forward_from_features(
+        self,
+        hidden_features: torch.Tensor,
+        confidence_features: torch.Tensor,
+        low_confidence: torch.Tensor,
+    ) -> torch.Tensor:
+        """Recompute phi's logits from detached rollout sufficient statistics."""
+        residual_hidden = self.up_proj(hidden_features.detach())
+        residual_hidden = residual_hidden + self.conf_proj(
+            confidence_features.detach().to(hidden_features.dtype)
+        )
+        base_logit = self._score_to_logit(low_confidence.detach().to(hidden_features.dtype))
         residual_logit = self.down_proj(F.gelu(residual_hidden)).squeeze(-1)
         return self.base_scale * base_logit + self.residual_scale * residual_logit
 
@@ -1204,6 +1262,10 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             config.hidden_size, config.vocab_size, bias=False)
         self.gap_remask_head = GapRemaskHead(config.hidden_size)
         self.gap_value_head = nn.Linear(config.hidden_size, 1, bias=False)
+        self.gap_state_value_head = GapStateValueHead(
+            config.hidden_size,
+            mlp_size=int(getattr(config, "gap_vgr_value_mlp_size", 256) or 256),
+        )
         self._puma_streaming_state = None
         self._puma_streaming_context = {"slot_offset": 0, "buffer_size": None}
         self._gap_collect_branch_debug = False
@@ -1213,6 +1275,10 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         self.post_init()
         with torch.no_grad():
             self.gap_value_head.weight.zero_()
+            self.gap_state_value_head.mlp[-1].weight.zero_()
+            self.gap_state_value_head.mlp[-1].bias.zero_()
+        validate_vgr_config(config)
+        validate_grpo_advantage_config(config)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -1646,7 +1712,17 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         cached = getattr(self, "_gap_opencompass_math_tools", None)
         if cached is not None:
             return cached
-        repo_root = _os.getenv("SDAR_REPO_ROOT", "/work/leotsia0416/projects/SDAR")
+        repo_root = _os.getenv("SDAR_REPO_ROOT")
+        if not repo_root:
+            canonical_root = _os.path.abspath(_os.path.join(_dir, "..", "..", ".."))
+            repo_root = next(
+                (
+                    candidate
+                    for candidate in (canonical_root, _os.getcwd())
+                    if _os.path.isdir(_os.path.join(candidate, "evaluation", "opencompass"))
+                ),
+                _os.getcwd(),
+            )
         oc_root = _os.getenv("SDAR_OPENCOMPASS_ROOT", _os.path.join(repo_root, "evaluation", "opencompass"))
         if oc_root and oc_root not in sys.path:
             sys.path.insert(0, oc_root)
@@ -1971,6 +2047,7 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         top_p: float,
         rollout_strategy: str,
         confidence_threshold: float,
+        action_callback: Optional[Callable] = None,
     ) -> torch.LongTensor:
         rollout_steps = max(1, int(denoising_steps))
         transfer_schedule = get_num_transfer_tokens(block_length, rollout_steps).to(window_inputs.device)
@@ -2011,6 +2088,8 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             )
 
             if current_stage >= rollout_steps:
+                if action_callback is not None:
+                    action_callback(current_inputs, masked_indices, proposal_ids, outputs.last_hidden_state, current_stage)
                 current_inputs[masked_indices] = proposal_ids[masked_indices]
                 break
 
@@ -2023,6 +2102,8 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                 confidence_threshold=confidence_threshold,
             )
             fill_mask = reveal_mask if reveal_mask.any() else masked_indices
+            if action_callback is not None:
+                action_callback(current_inputs, fill_mask, proposal_ids, outputs.last_hidden_state, current_stage)
             current_inputs[fill_mask] = proposal_ids[fill_mask]
             current_stage += 1
 
@@ -2352,14 +2433,16 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         sample_top_k: int,
         sample_top_p: float,
         enable_remask_actions: bool = True,
-    ) -> tuple[torch.LongTensor, torch.BoolTensor, torch.FloatTensor, torch.FloatTensor, torch.FloatTensor, torch.BoolTensor, torch.BoolTensor, torch.BoolTensor]:
+        return_vgr_trace: bool = False,
+    ):
         base_batch_size = noisy_input_ids.shape[0]
         block_length = int(self.config.block_size)
         num_samples = max(1, int(num_samples))
         batch_size = base_batch_size * num_samples
         source_valid_lengths = [max(0, int(v)) for _ in range(num_samples) for v in valid_lengths]
         prompt_lengths = [max(0, int(p)) for _ in range(num_samples) for p in prompt_lengths]
-        eval_gen_length = _gap_env_int("SDAR_GAP_GRPO_EVAL_GEN_LENGTH", 1024)
+        configured_gen_length = int(getattr(self.config, "gap_vgr_rollout_gen_length", 1024) or 1024)
+        eval_gen_length = _gap_env_int("SDAR_GAP_GRPO_EVAL_GEN_LENGTH", configured_gen_length)
         eval_gen_length = max(1, int(eval_gen_length))
         valid_lengths = [prompt_length + eval_gen_length for prompt_length in prompt_lengths]
         total_lengths = [
@@ -2372,7 +2455,14 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             zeros = torch.zeros((num_samples, base_batch_size), dtype=torch.float32, device=noisy_input_ids.device)
             empty_mask = torch.zeros_like(empty, dtype=torch.bool)
             empty_flags = torch.zeros((num_samples, base_batch_size), dtype=torch.bool, device=noisy_input_ids.device)
-            return empty, empty_mask, zeros, zeros.mean(dim=0), zeros, empty_flags, empty_flags, torch.zeros((num_samples, base_batch_size, empty.shape[1]), dtype=torch.bool, device=noisy_input_ids.device)
+            result = (empty, empty_mask, zeros, zeros.mean(dim=0), zeros, empty_flags, empty_flags, torch.zeros((num_samples, base_batch_size, empty.shape[1]), dtype=torch.bool, device=noisy_input_ids.device))
+            if return_vgr_trace:
+                traces = [
+                    GapRolloutTrace(f"parent-{row_idx % base_batch_size}", row_idx // base_batch_size, not enable_remask_actions)
+                    for row_idx in range(batch_size)
+                ]
+                return (*result, traces)
+            return result
 
         strict_eval_decode = _gap_env_flag("SDAR_GAP_GRPO_STRICT_EVAL_DECODE", False)
         restore_model_training = bool(strict_eval_decode and self.model.training)
@@ -2442,6 +2532,15 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         candidate_counts = torch.zeros(batch_size, dtype=torch.float32, device=device)
         remask_counts = torch.zeros(batch_size, dtype=torch.float32, device=device)
         action_full_flat = torch.zeros((batch_size, max_total_length), dtype=torch.bool, device=device)
+        executed_revision_counts = torch.zeros(batch_size, dtype=torch.long, device=device)
+        vgr_traces = [
+            GapRolloutTrace(
+                parent_state_id=f"parent-{row_idx % base_batch_size}",
+                branch_index=row_idx // base_batch_size,
+                is_keep_branch=not enable_remask_actions,
+            )
+            for row_idx in range(batch_size)
+        ] if return_vgr_trace else None
         stop_hits = torch.zeros(batch_size, dtype=torch.bool, device=device)
         prefix_guard_tokens = _gap_env_int("SDAR_GAP_GRPO_REMASK_PREFIX_GUARD_TOKENS", 0)
         tail_guard_blocks = _gap_env_int("SDAR_GAP_GRPO_REMASK_TAIL_GUARD_BLOCKS", 1)
@@ -2450,6 +2549,9 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         remask_interval_blocks = max(1, _gap_env_int("SDAR_GAP_GRPO_REMASK_INTERVAL_BLOCKS", 1))
         max_remask_candidates = max(1, int(getattr(self.config, "gap_remask_adv_max_candidates", 1) or 1))
         prob_eps = float(getattr(self.config, "gap_grpo_sample_prob_eps", 1e-4) or 1e-4)
+        heartbeat_interval = _gap_env_int("SDAR_GAP_ROLLOUT_HEARTBEAT_INTERVAL_BLOCKS", 0)
+        heartbeat_enabled = heartbeat_interval > 0 and _gap_is_rank0()
+        debug_step = int(getattr(self, "_gap_debug_global_step", -1))
 
         for block_idx in range(prefill_blocks, num_blocks):
             if bool(finished.all().item()):
@@ -2457,6 +2559,14 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             active_rows = (~finished) & row_num_blocks.gt(block_idx)
             if not bool(active_rows.any().item()):
                 break
+            generated_block_idx = block_idx - prefill_blocks
+            if heartbeat_enabled and generated_block_idx % heartbeat_interval == 0:
+                _gap_stderr(
+                    "[VGR rollout] "
+                    f"step={debug_step} kind={'revision' if enable_remask_actions else 'baseline'} "
+                    f"block={generated_block_idx}/{max(0, num_blocks - prefill_blocks)} "
+                    f"branches={batch_size}"
+                )
 
             while block_idx - window_start_block >= window_blocks:
                 commit_start = window_start_block * block_length
@@ -2479,6 +2589,57 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             window_attention_mask = attention_mask[:, :, window_token_start:window_token_end, :window_token_end]
             window_position_ids = rollout_position_ids[:, window_slice]
 
+            def _record_denoising_actions(current_window, fill_mask, proposal_ids, hidden_states, denoise_stage):
+                if vgr_traces is None:
+                    return
+                rows = torch.nonzero(fill_mask.any(dim=1) & active_rows, as_tuple=False).flatten().tolist()
+                for trace_row in rows:
+                    local_positions = torch.nonzero(fill_mask[trace_row], as_tuple=False).flatten()
+                    global_action_positions = local_positions + window_token_start
+                    valid_actions = global_action_positions.lt(valid_lengths[trace_row])
+                    local_positions = local_positions[valid_actions]
+                    global_action_positions = global_action_positions[valid_actions]
+                    if global_action_positions.numel() == 0:
+                        continue
+                    state = x[trace_row].clone()
+                    state[window_slice] = current_window[trace_row]
+                    stride = max(1, int(getattr(self.config, "gap_vgr_critic_denoise_stride", 4) or 4))
+                    record_index = len(vgr_traces[trace_row].denoising_actions)
+                    callback_global_positions = torch.arange(window_token_start, window_token_end, device=device)
+                    visible_mask = (
+                        callback_global_positions.ge(prompt_lengths[trace_row])
+                        & callback_global_positions.lt(valid_lengths[trace_row])
+                        & current_window[trace_row].ne(self.config.mask_token_id)
+                    )
+                    pooled_feature = None
+                    if record_index % stride == 0:
+                        visible_hidden = (
+                            hidden_states[trace_row, visible_mask]
+                            if visible_mask.any()
+                            else hidden_states[trace_row]
+                        )
+                        pooled_feature = _gap_finite_token_mean(visible_hidden)
+                    total_denoise_blocks = max(1, int(row_num_blocks[trace_row].item()) - prefill_blocks)
+                    vgr_traces[trace_row].denoising_actions.append(GapDenoisingAction(
+                        checkpoint_index=int(
+                            (block_idx - prefill_blocks)
+                            * max(1, int(getattr(self.config, "gap_rollout_steps", block_length)))
+                            + denoise_stage
+                        ),
+                        token_ids=proposal_ids[trace_row, local_positions],
+                        action_positions=global_action_positions,
+                        state_token_ids=state,
+                        position_ids=rollout_position_ids[trace_row].clone(),
+                        valid_length=int(valid_lengths[trace_row]),
+                        state_feature=pooled_feature,
+                        progress=min(1.0, float(block_idx - prefill_blocks + 1) / total_denoise_blocks),
+                        masked_fraction=float(current_window[trace_row].eq(self.config.mask_token_id).float().mean().item()),
+                        executed_revision_count=int(executed_revision_counts[trace_row].item()),
+                        sampling_temperature=float(sample_temperature),
+                        sampling_top_k=int(sample_top_k),
+                        sampling_top_p=float(sample_top_p),
+                    ))
+
             window_inputs = self._decode_gap_eval_window(
                 window_inputs=window_inputs,
                 window_attention_mask=window_attention_mask,
@@ -2492,6 +2653,7 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                 top_p=sample_top_p,
                 rollout_strategy=rollout_strategy,
                 confidence_threshold=rollout_confidence_threshold,
+                action_callback=_record_denoising_actions if return_vgr_trace else None,
             )
 
             global_positions = torch.arange(window_token_start, window_token_end, device=device).unsqueeze(0)
@@ -2511,8 +2673,10 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
 
             generated_blocks = (block_idx - prefill_blocks) + 1
             remask_active = (generated_blocks - 1) % remask_interval_blocks == 0
+            if return_vgr_trace and str(getattr(self.config, "gap_vgr_experiment_mode", "")) == "outcome_single":
+                remask_active = remask_active and all(not trace.decisions for trace in vgr_traces)
 
-            if enable_remask_actions and remask_active and candidate_mask.any():
+            if remask_active and (enable_remask_actions or return_vgr_trace) and (candidate_mask.any() or return_vgr_trace):
                 score_attention_mask = self._to_gap_block_mask(window_attention_mask) if self.model.training and not strict_eval_decode else window_attention_mask
                 outputs = self.model(
                     window_inputs,
@@ -2525,23 +2689,66 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                     return_dict=True,
                 )
                 score_logits = self.lm_head(outputs.last_hidden_state).float()
-                action_probs = torch.sigmoid(self.gap_remask_head(outputs.last_hidden_state, score_logits)).float().clamp(prob_eps, 1.0 - prob_eps)
-                sampled_actions = torch.bernoulli(action_probs).to(torch.bool) & candidate_mask
+                remask_head_logits = self.gap_remask_head(outputs.last_hidden_state, score_logits)
+                action_probs = torch.sigmoid(remask_head_logits).float().clamp(prob_eps, 1.0 - prob_eps)
+                sampled_actions = (
+                    sample_factorized_bernoulli(action_probs, candidate_mask)
+                    if enable_remask_actions
+                    else torch.zeros_like(candidate_mask)
+                )
+                confidence_features, low_confidence = self.gap_remask_head.build_confidence_features(score_logits)
                 for row_idx in range(batch_size):
                     row_candidates = torch.nonzero(candidate_mask[row_idx], as_tuple=False).flatten()
-                    if row_candidates.numel() == 0:
-                        continue
                     row_actions = torch.nonzero(sampled_actions[row_idx], as_tuple=False).flatten()
-                    if row_actions.numel() > max_remask_candidates:
+                    # Paper VGR uses the literal factorized Bernoulli action.  The
+                    # historical top-k projection remains byte-for-byte legacy-only.
+                    if not return_vgr_trace and row_actions.numel() > max_remask_candidates:
                         keep = torch.topk(action_probs[row_idx, row_actions], k=max_remask_candidates, sorted=False).indices
                         new_row = torch.zeros_like(sampled_actions[row_idx])
                         new_row[row_actions[keep]] = True
                         sampled_actions[row_idx] = new_row
-                    p = action_probs[row_idx, row_candidates]
-                    a = sampled_actions[row_idx, row_candidates].to(p.dtype)
-                    logprob_sums[row_idx] += (a * p.log() + (1.0 - a) * (1.0 - p).log()).sum()
-                    entropy_sums[row_idx] += (-(p * p.log() + (1.0 - p) * (1.0 - p).log())).sum()
-                    candidate_counts[row_idx] += float(row_candidates.numel())
+                    if row_candidates.numel() > 0:
+                        p = action_probs[row_idx, row_candidates]
+                        a = sampled_actions[row_idx, row_candidates].to(p.dtype)
+                        logprob_sums[row_idx] += (a * p.log() + (1.0 - a) * (1.0 - p).log()).sum()
+                        entropy_sums[row_idx] += (-(p * p.log() + (1.0 - p) * (1.0 - p).log())).sum()
+                        candidate_counts[row_idx] += float(row_candidates.numel())
+                    if vgr_traces is not None and bool(active_rows[row_idx].item()):
+                        local_global_positions = global_positions[0]
+                        visible_state_mask = (
+                            local_global_positions.ge(prompt_lengths[row_idx])
+                            & local_global_positions.lt(valid_lengths[row_idx])
+                            & window_inputs[row_idx].ne(self.config.mask_token_id)
+                        )
+                        if visible_state_mask.any():
+                            pooled_state = _gap_finite_token_mean(
+                                outputs.last_hidden_state[row_idx, visible_state_mask]
+                            )
+                        else:
+                            pooled_state = _gap_finite_token_mean(outputs.last_hidden_state[row_idx])
+                        masked_fraction = float(
+                            window_inputs[row_idx].eq(self.config.mask_token_id).to(torch.float32).mean().item()
+                        )
+                        denominator_blocks = max(1, int(row_num_blocks[row_idx].item()) - prefill_blocks)
+                        progress = min(1.0, float(generated_blocks) / float(denominator_blocks))
+                        decision = GapRevisionDecision(
+                            branch_index=vgr_traces[row_idx].branch_index,
+                            checkpoint_index=int(generated_blocks - 1),
+                            state_id=f"b{vgr_traces[row_idx].branch_index}-c{generated_blocks - 1}",
+                            candidate_positions=local_global_positions[row_candidates],
+                            candidate_hidden_features=outputs.last_hidden_state[row_idx, row_candidates],
+                            candidate_confidence_features=confidence_features[row_idx, row_candidates],
+                            candidate_low_confidence=low_confidence[row_idx, row_candidates],
+                            sampled_actions=sampled_actions[row_idx, row_candidates],
+                            progress=progress,
+                            masked_fraction=masked_fraction,
+                            executed_revision_count=int(executed_revision_counts[row_idx].item()),
+                            state_feature=pooled_state,
+                            denoising_action_offset=len(vgr_traces[row_idx].denoising_actions),
+                        )
+                        vgr_traces[row_idx].decisions.append(decision)
+                        if decision.executed:
+                            executed_revision_counts[row_idx] += 1
                 if sampled_actions.any():
                     window_inputs[sampled_actions] = self.config.mask_token_id
                     global_action_positions = global_positions.expand(batch_size, -1)[sampled_actions]
@@ -2550,6 +2757,37 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                     if valid_action_mask.any():
                         action_full_flat[global_action_rows[valid_action_mask], global_action_positions[valid_action_mask]] = True
                     remask_counts += sampled_actions.to(torch.float32).sum(dim=1)
+                    if (
+                        vgr_traces is not None
+                        and str(getattr(self.config, "gap_vgr_experiment_mode", "")) == "immediate_value_multi"
+                    ):
+                        # "Immediate" is explicitly the post-remask,
+                        # pre-regeneration state, not the next denoising step.
+                        post_outputs = self.model(
+                            window_inputs,
+                            attention_mask=score_attention_mask,
+                            position_ids=window_position_ids,
+                            past_key_values=prefix_cache,
+                            use_cache=True,
+                            store_kv=False,
+                            output_hidden_states=True,
+                            return_dict=True,
+                        )
+                        for row_idx in torch.nonzero(sampled_actions.any(dim=1), as_tuple=False).flatten().tolist():
+                            decision = vgr_traces[row_idx].decisions[-1]
+                            visible_post_mask = (
+                                global_positions[0].ge(prompt_lengths[row_idx])
+                                & global_positions[0].lt(valid_lengths[row_idx])
+                                & window_inputs[row_idx].ne(self.config.mask_token_id)
+                            )
+                            if visible_post_mask.any():
+                                decision.post_remask_state_feature = _gap_finite_token_mean(
+                                    post_outputs.last_hidden_state[row_idx, visible_post_mask]
+                                ).detach()
+                            else:
+                                decision.post_remask_state_feature = _gap_finite_token_mean(
+                                    post_outputs.last_hidden_state[row_idx]
+                                ).detach()
                     window_inputs = self._decode_gap_eval_window(
                         window_inputs=window_inputs,
                         window_attention_mask=window_attention_mask,
@@ -2563,6 +2801,7 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                         top_p=sample_top_p,
                         rollout_strategy=rollout_strategy,
                         confidence_threshold=rollout_confidence_threshold,
+                        action_callback=_record_denoising_actions if return_vgr_trace else None,
                     )
 
             window_inputs[~active_rows] = frozen_window_inputs[~active_rows]
@@ -2594,9 +2833,12 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         entropy = (entropy_sums / candidate_counts.clamp_min(1.0)).view(num_samples, base_batch_size).mean(dim=0)
         remask_rate = (remask_counts / candidate_counts.clamp_min(1.0)).view(num_samples, base_batch_size)
         action_full = action_full_flat.view(num_samples, base_batch_size, -1)
+        if vgr_traces is not None:
+            for row_idx, trace in enumerate(vgr_traces):
+                trace.terminal_state = terminal[row_idx].detach()
         if restore_model_training:
             self.model.train()
-        return (
+        result = (
             terminal,
             eval_target_mask,
             logprob,
@@ -2606,6 +2848,7 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             length_cap_hits.view(num_samples, base_batch_size),
             action_full,
         )
+        return (*result, vgr_traces) if vgr_traces is not None else result
 
     @torch.no_grad()
     def _compute_gap_masked_proposals(
@@ -2934,6 +3177,730 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         entropy_per_batch = entropy_per_batch / candidate_counts_per_batch
         return logprob_per_batch, entropy_per_batch
 
+    def _compute_gap_vgr_denoising_records_logprob(
+        self, records: list[GapDenoisingAction]
+    ) -> torch.Tensor:
+        """Replay several fixed denoising actions in one backbone invocation."""
+        if not records:
+            return self.lm_head.weight.new_empty(0, dtype=torch.float32)
+        sequence_lengths = {int(record.state_token_ids.shape[0]) for record in records}
+        if len(sequence_lengths) != 1:
+            raise ValueError("Batched VGR replay records must have the same sequence length")
+
+        state = torch.stack([record.state_token_ids for record in records], dim=0)
+        clean_action_state = state.clone()
+        action_mask = torch.zeros_like(state, dtype=torch.bool)
+        replay_positions = torch.stack([record.position_ids for record in records], dim=0)
+        action_counts = []
+        for row_idx, record in enumerate(records):
+            clean_action_state[row_idx, record.action_positions] = record.token_ids
+            action_mask[row_idx, record.action_positions] = True
+            action_counts.append(int(record.token_ids.numel()))
+        replay_num_tokens = [state.new_tensor([state.shape[1]]) for _ in records]
+        (
+            concat_input_ids,
+            concat_position_ids,
+            replay_attention_mask,
+            _,
+            logits_to_keep,
+            _,
+        ) = self.build_bd_training_inputs(
+            inputs_ids=clean_action_state,
+            noisy_inputs_ids=state,
+            position_ids=replay_positions,
+            logits_to_keep_half=action_mask,
+            num_tokens=replay_num_tokens,
+        )
+        outputs = self.model(
+            input_ids=concat_input_ids,
+            attention_mask=replay_attention_mask,
+            position_ids=concat_position_ids,
+            output_attentions=False,
+            output_hidden_states=False,
+            return_dict=True,
+        )
+        hidden = outputs.last_hidden_state[logits_to_keep].contiguous()
+        all_logits = self.lm_head(hidden).float()
+        if not torch.isfinite(all_logits).all():
+            raise FloatingPointError("Non-finite backbone logits encountered during VGR policy replay")
+        logprobs = []
+        offset = 0
+        for record, action_count in zip(records, action_counts):
+            logits = all_logits[offset : offset + action_count]
+            offset += action_count
+            if record.sampling_temperature > 0.0:
+                logits = logits / max(record.sampling_temperature, 1e-5)
+            original_logits = logits
+            if 0 < record.sampling_top_k < logits.shape[-1]:
+                kth = torch.topk(logits, k=record.sampling_top_k, dim=-1).values[..., -1, None]
+                logits = logits.masked_fill(logits < kth, float("-inf"))
+            if 0.0 < record.sampling_top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
+                cumulative = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+                sorted_remove = cumulative > record.sampling_top_p
+                sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
+                sorted_remove[..., 0] = False
+                remove = torch.zeros_like(sorted_remove, dtype=torch.bool)
+                remove.scatter_(dim=-1, index=sorted_indices, src=sorted_remove)
+                logits = logits.masked_fill(remove, float("-inf"))
+            token_ids = record.token_ids.to(device=logits.device)
+            logits, forced_count = restore_sampled_token_support(
+                logits, original_logits, token_ids
+            )
+            self._gap_vgr_replay_forced_support_count = (
+                int(getattr(self, "_gap_vgr_replay_forced_support_count", 0))
+                + int(forced_count.item())
+            )
+            logprobs.append(
+                logits.log_softmax(dim=-1).gather(-1, token_ids.unsqueeze(-1)).squeeze(-1).mean()
+            )
+        return torch.stack(logprobs)
+
+    def _compute_gap_vgr_denoising_record_logprob(self, record: GapDenoisingAction) -> torch.Tensor:
+        return self._compute_gap_vgr_denoising_records_logprob([record])[0]
+
+    def _compute_gap_vgr_denoising_trace_logprob(self, trace: GapRolloutTrace) -> torch.Tensor:
+        """Replay fixed sampled diffusion actions at their exact rollout states."""
+        weighted_logprobs = []
+        weights = []
+        for record in trace.denoising_actions:
+            count = max(1, int(record.token_ids.numel()))
+            weighted_logprobs.append(self._compute_gap_vgr_denoising_record_logprob(record) * count)
+            weights.append(count)
+        if not weighted_logprobs:
+            return self.lm_head.weight.sum() * 0.0
+        return torch.stack(weighted_logprobs).sum() / float(sum(weights))
+
+    def _compute_gap_vgr_denoising_surrogate(
+        self,
+        traces: list[GapRolloutTrace],
+        advantages: list[torch.Tensor],
+        loss_weight: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Bound replay memory while preserving the exact full-theta gradient.
+
+        ``autograd.grad`` consumes one replay graph at a time.  A zero-valued
+        linear surrogate then exposes the accumulated gradient to the Trainer's
+        normal backward/DDP/DeepSpeed step.  This avoids retaining hundreds of
+        full-backbone graphs for a long multi-revision trajectory.
+        """
+        theta = [
+            parameter
+            for name, parameter in self.named_parameters()
+            if parameter.requires_grad
+            and not name.startswith(("gap_remask_head.", "gap_value_head.", "gap_state_value_head."))
+        ]
+        if loss_weight <= 0.0 or not theta:
+            zero = self.lm_head.weight.sum() * 0.0
+            metrics = {
+                "vgr_policy_records_total": zero.detach().float(),
+                "vgr_policy_records_replayed": zero.detach().float(),
+                "vgr_policy_replay_chunks": zero.detach().float(),
+                "vgr_policy_forced_support_tokens": zero.detach().float(),
+            }
+            return zero, zero.detach(), metrics
+        accumulated = [None] * len(theta)
+        raw_value = self.lm_head.weight.new_zeros((), dtype=torch.float32)
+        trace_denominator = float(max(1, len(traces)))
+        max_records = int(getattr(self.config, "gap_vgr_max_policy_records_per_branch", 0) or 0)
+        replay_batch_size = max(1, int(getattr(self.config, "gap_vgr_policy_replay_batch_size", 1) or 1))
+        replay_records: list[GapDenoisingAction] = []
+        replay_coefficients: list[torch.Tensor] = []
+        total_record_count = 0
+        self._gap_vgr_replay_forced_support_count = 0
+        for trace, advantage in zip(traces, advantages):
+            total_actions = sum(int(record.token_ids.numel()) for record in trace.denoising_actions)
+            if total_actions <= 0:
+                continue
+            total_record_count += len(trace.denoising_actions)
+            selected_records = (
+                uniformly_subsample_sequence(trace.denoising_actions, max_records)
+                if max_records > 0
+                else list(trace.denoising_actions)
+            )
+            selected_action_count = sum(int(record.token_ids.numel()) for record in selected_records)
+            if selected_action_count <= 0:
+                continue
+            for record in selected_records:
+                action_fraction = float(record.token_ids.numel()) / float(selected_action_count)
+                replay_records.append(record)
+                replay_coefficients.append(
+                    -(advantage.detach().float() * action_fraction / trace_denominator)
+                )
+
+        replay_chunk_count = 0
+        for chunk_start in range(0, len(replay_records), replay_batch_size):
+            chunk_records = replay_records[chunk_start : chunk_start + replay_batch_size]
+            chunk_coefficients = torch.stack(
+                replay_coefficients[chunk_start : chunk_start + replay_batch_size]
+            )
+            record_logprobs = self._compute_gap_vgr_denoising_records_logprob(chunk_records)
+            raw_terms = chunk_coefficients.to(record_logprobs.device) * record_logprobs
+            weighted_term = raw_terms.sum() * float(loss_weight)
+            gradients = torch.autograd.grad(weighted_term, theta, allow_unused=True)
+            with torch.no_grad():
+                raw_value = raw_value + raw_terms.detach().float().sum()
+                for index, gradient in enumerate(gradients):
+                    if gradient is None:
+                        continue
+                    if accumulated[index] is None:
+                        accumulated[index] = gradient.detach()
+                    else:
+                        accumulated[index].add_(gradient.detach())
+            replay_chunk_count += 1
+            if _gap_debug_enabled():
+                _gap_stderr(
+                    "[VGR replay] "
+                    f"step={getattr(self, '_gap_debug_global_step', -1)} "
+                    f"chunk={replay_chunk_count} "
+                    f"replayed={min(chunk_start + len(chunk_records), len(replay_records))}/"
+                    f"{len(replay_records)} source_records={total_record_count}"
+                )
+            del gradients, weighted_term, raw_terms, record_logprobs
+        surrogate = linear_gradient_surrogate(theta, accumulated, raw_value * float(loss_weight))
+        reference = self.lm_head.weight
+        metrics = {
+            "vgr_policy_records_total": reference.new_tensor(float(total_record_count)),
+            "vgr_policy_records_replayed": reference.new_tensor(float(len(replay_records))),
+            "vgr_policy_replay_chunks": reference.new_tensor(float(replay_chunk_count)),
+            "vgr_policy_forced_support_tokens": reference.new_tensor(
+                float(getattr(self, "_gap_vgr_replay_forced_support_count", 0))
+            ),
+        }
+        return surrogate, raw_value, metrics
+
+    def _validate_gap_vgr_trainable_stage(self, training_stage: str) -> None:
+        """Fail closed when a staged VGR run exposes the wrong parameters."""
+        if training_stage == "joint":
+            return
+        if getattr(self, "_gap_vgr_validated_training_stage", None) == training_stage:
+            return
+        expected_prefix = {
+            "value_only": "gap_state_value_head.",
+            "remask_only": "gap_remask_head.",
+        }[training_stage]
+        trainable = [name for name, parameter in self.named_parameters() if parameter.requires_grad]
+        unexpected = [name for name in trainable if not name.startswith(expected_prefix)]
+        expected = [name for name in trainable if name.startswith(expected_prefix)]
+        if unexpected:
+            preview = ", ".join(unexpected[:8])
+            raise RuntimeError(
+                f"{training_stage} VGR exposed parameters outside {expected_prefix}: {preview}"
+            )
+        if not expected:
+            raise RuntimeError(f"{training_stage} VGR has no trainable parameters under {expected_prefix}")
+        self._gap_vgr_trainable_parameter_count = sum(
+            parameter.numel() for parameter in self.parameters() if parameter.requires_grad
+        )
+        self._gap_vgr_validated_training_stage = training_stage
+
+    def _compute_gap_vgr_loss(
+        self,
+        clean_input_ids: torch.LongTensor,
+        labels: torch.LongTensor,
+        position_ids: torch.LongTensor,
+        num_tokens,
+        remask_logits: torch.FloatTensor,
+        gap_outputs,
+        rollout_strategy: str,
+        rollout_confidence_threshold: float,
+        target_scope_mask: torch.BoolTensor,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Collect current-policy traces and optimize the strict VGR objective."""
+        validate_vgr_config(self.config)
+        training_stage = str(getattr(self.config, "gap_vgr_training_stage", "joint"))
+        self._validate_gap_vgr_trainable_stage(training_stage)
+        vgr_debug = _gap_debug_enabled()
+        vgr_started_at = time.perf_counter()
+        batch_size = clean_input_ids.shape[0]
+        num_revision_branches = max(1, int(getattr(self.config, "gap_grpo_num_samples", 1) or 1))
+        experiment_mode = str(getattr(self.config, "gap_vgr_experiment_mode", "delayed_value_multi"))
+        credit_mode = str(getattr(self.config, "gap_vgr_credit_mode", "paper_vgr"))
+        value_scope = str(getattr(self.config, "gap_vgr_value_credit_scope", "joint_action"))
+        eps = float(getattr(self.config, "gap_grpo_advantage_eps", 1e-4) or 1e-4)
+        lambda_cost = float(getattr(self.config, "gap_vgr_revision_cost_weight", 0.0) or 0.0)
+        terminal_weight = float(getattr(self.config, "gap_grpo_terminal_reward_weight", 1.0) or 1.0)
+        format_weight = float(getattr(self.config, "gap_grpo_format_reward_weight", 0.0) or 0.0)
+        rollout_temperature = float(getattr(self.config, "gap_grpo_rollout_temperature", 0.0) or 0.0)
+        rollout_top_k = int(getattr(self.config, "gap_grpo_rollout_top_k", 0) or 0)
+        rollout_top_p = float(getattr(self.config, "gap_grpo_rollout_top_p", 1.0) or 1.0)
+        valid_lengths = [self._resolve_gap_valid_length(num_tokens[row_idx]) for row_idx in range(batch_size)]
+        prompt_lengths = [self._compute_gap_answer_start(labels[row_idx], valid_lengths[row_idx]) for row_idx in range(batch_size)]
+
+        with torch.no_grad():
+            if vgr_debug:
+                _gap_stderr(
+                    "[VGR phase] "
+                    f"step={getattr(self, '_gap_debug_global_step', -1)} phase=baseline_rollout_start"
+                )
+            baseline_result = self._rollout_gap_group_eval_with_sampled_remask(
+                noisy_input_ids=gap_outputs.z_accept,
+                labels=labels,
+                position_ids=position_ids,
+                valid_lengths=valid_lengths,
+                prompt_lengths=prompt_lengths,
+                num_samples=1,
+                rollout_strategy=rollout_strategy,
+                rollout_confidence_threshold=rollout_confidence_threshold,
+                sample_temperature=rollout_temperature,
+                sample_top_k=rollout_top_k,
+                sample_top_p=rollout_top_p,
+                enable_remask_actions=False,
+                return_vgr_trace=True,
+            )
+            (
+                baseline_terminal,
+                baseline_eval_mask,
+                _, _, _, _, _, _,
+                baseline_traces,
+            ) = baseline_result
+            if vgr_debug:
+                _gap_stderr(
+                    "[VGR phase] "
+                    f"step={getattr(self, '_gap_debug_global_step', -1)} phase=baseline_rollout_done "
+                    f"elapsed_sec={time.perf_counter() - vgr_started_at:.2f}"
+                )
+            revision_result = self._rollout_gap_group_eval_with_sampled_remask(
+                noisy_input_ids=gap_outputs.z_accept,
+                labels=labels,
+                position_ids=position_ids,
+                valid_lengths=valid_lengths,
+                prompt_lengths=prompt_lengths,
+                num_samples=num_revision_branches,
+                rollout_strategy=rollout_strategy,
+                rollout_confidence_threshold=rollout_confidence_threshold,
+                sample_temperature=rollout_temperature,
+                sample_top_k=rollout_top_k,
+                sample_top_p=rollout_top_p,
+                enable_remask_actions=True,
+                return_vgr_trace=True,
+            )
+            (
+                revision_terminal,
+                revision_eval_mask,
+                rollout_logprob,
+                rollout_entropy,
+                _, _, _, _,
+                revision_traces,
+            ) = revision_result
+            if vgr_debug:
+                _gap_stderr(
+                    "[VGR phase] "
+                    f"step={getattr(self, '_gap_debug_global_step', -1)} phase=revision_rollout_done "
+                    f"elapsed_sec={time.perf_counter() - vgr_started_at:.2f}"
+                )
+            baseline_correct = self._compute_gap_terminal_answer_rewards(
+                clean_input_ids, baseline_terminal, target_scope_mask, baseline_eval_mask
+            )
+            clean_flat = clean_input_ids.unsqueeze(0).repeat(num_revision_branches, 1, 1).view(num_revision_branches * batch_size, -1)
+            target_flat = target_scope_mask.unsqueeze(0).repeat(num_revision_branches, 1, 1).view(num_revision_branches * batch_size, -1)
+            revision_correct = self._compute_gap_terminal_answer_rewards(
+                clean_flat, revision_terminal, target_flat, revision_eval_mask
+            ).view(num_revision_branches, batch_size)
+            baseline_format = torch.zeros_like(baseline_correct)
+            revision_format = torch.zeros_like(revision_correct)
+            if format_weight > 0.0:
+                for row_idx in range(batch_size):
+                    text = self._decode_gap_response_tokens(baseline_terminal[row_idx][baseline_eval_mask[row_idx]])
+                    baseline_format[row_idx] = 1.0 if self._extract_gap_boxed_answer(text) else 0.0
+                for flat_idx in range(revision_terminal.shape[0]):
+                    text = self._decode_gap_response_tokens(revision_terminal[flat_idx][revision_eval_mask[flat_idx]])
+                    revision_format.view(-1)[flat_idx] = 1.0 if self._extract_gap_boxed_answer(text) else 0.0
+
+        baseline_returns = terminal_weight * baseline_correct + format_weight * baseline_format
+        revision_returns = terminal_weight * revision_correct + format_weight * revision_format
+        sampled_kl = None
+        actor_logprob = None
+        reference_logprob = None
+        kl_coef = float(getattr(self.config, "gap_grpo_kl_coef", 0.0) or 0.0)
+        if kl_coef > 0.0:
+            reference_model = self._get_gap_reference_model()
+            revision_position_ids = position_ids.unsqueeze(0).repeat(
+                num_revision_branches, 1, 1
+            ).view(num_revision_branches * batch_size, -1)
+            revision_position_ids = self._extend_gap_position_ids_to_length(
+                revision_position_ids, revision_terminal.shape[1]
+            )
+            actor_logprob = self._compute_gap_sequence_logprob_means(
+                model=self,
+                input_ids=revision_terminal,
+                position_ids=revision_position_ids,
+                target_scope_mask=revision_eval_mask,
+                require_grad=False,
+                chunk_size=1,
+            ).view(num_revision_branches, batch_size)
+            reference_logprob = self._compute_gap_sequence_logprob_means(
+                model=reference_model,
+                input_ids=revision_terminal,
+                position_ids=revision_position_ids,
+                target_scope_mask=revision_eval_mask,
+                require_grad=False,
+                chunk_size=1,
+            ).view(num_revision_branches, batch_size)
+            revision_returns, sampled_kl = apply_sampled_reference_kl(
+                revision_returns,
+                actor_logprob,
+                reference_logprob,
+                kl_coef,
+            )
+            if vgr_debug:
+                _gap_stderr(
+                    "[VGR phase] "
+                    f"step={getattr(self, '_gap_debug_global_step', -1)} phase=kl_scoring_done "
+                    f"elapsed_sec={time.perf_counter() - vgr_started_at:.2f} "
+                    f"kl_mean={float(sampled_kl.mean().item()):.6g}"
+                )
+        for row_idx, trace in enumerate(baseline_traces):
+            trace.terminal_correct = float(baseline_correct[row_idx].item())
+            trace.total_return = float(baseline_returns[row_idx].item())
+            trace.branch_index = 0
+        for flat_idx, trace in enumerate(revision_traces):
+            branch_idx = flat_idx // batch_size
+            row_idx = flat_idx % batch_size
+            trace.terminal_correct = float(revision_correct[branch_idx, row_idx].item())
+            trace.total_return = float(revision_returns[branch_idx, row_idx].item())
+            trace.branch_index = branch_idx + 1
+            for decision in trace.decisions:
+                decision.branch_index = branch_idx + 1
+
+        denoise_advantages = []
+        revision_advantages = []
+        zero_sigma_flags = []
+        sigma_values = []
+        revision_cost_values = []
+        terminal_gain_values = []
+        for row_idx in range(batch_size):
+            costs = revision_returns.new_tensor([
+                revision_traces[branch_idx * batch_size + row_idx].revision_cost
+                for branch_idx in range(num_revision_branches)
+            ])
+            a_d, a_r, sigma, zero_sigma = paper_outcome_advantages(
+                baseline_returns[row_idx], revision_returns[:, row_idx], costs, lambda_cost, eps
+            )
+            denoise_advantages.append(a_d)
+            revision_advantages.append(a_r)
+            sigma_values.append(sigma)
+            zero_sigma_flags.append(zero_sigma.to(torch.float32))
+            revision_cost_values.extend(costs.unbind())
+            terminal_gain_values.extend((revision_returns[:, row_idx] - baseline_returns[row_idx]).unbind())
+        denoise_advantages_tensor = torch.stack(denoise_advantages, dim=1)  # [keep+branches, batch]
+        revision_advantages_tensor = torch.stack(revision_advantages, dim=1)
+
+        # Re-score every fixed denoising token action at the exact state from
+        # which it was sampled. One replay graph is consumed at a time so long
+        # traces do not retain hundreds of full-backbone activation graphs.
+        denoise_weight = float(getattr(self.config, "gap_vgr_denoise_loss_weight", 1.0) or 0.0)
+        denoise_traces = list(baseline_traces) + list(revision_traces)
+        denoise_trace_advantages = [
+            denoise_advantages_tensor[0, row_idx] for row_idx in range(batch_size)
+        ] + [
+            denoise_advantages_tensor[branch_idx + 1, row_idx]
+            for branch_idx in range(num_revision_branches)
+            for row_idx in range(batch_size)
+        ]
+        denoise_policy_loss, denoise_policy_value, denoise_replay_metrics = self._compute_gap_vgr_denoising_surrogate(
+            denoise_traces, denoise_trace_advantages, denoise_weight
+        )
+        if vgr_debug:
+            _gap_stderr(
+                "[VGR phase] "
+                f"step={getattr(self, '_gap_debug_global_step', -1)} phase=denoise_replay_done "
+                f"elapsed_sec={time.perf_counter() - vgr_started_at:.2f}"
+            )
+
+        current_step = max(0, int(getattr(self, "_gap_debug_global_step", 0)))
+        alpha = vgr_alpha(
+            current_step,
+            int(getattr(self.config, "gap_vgr_q0", 0)),
+            int(getattr(self.config, "gap_vgr_q1", 1)),
+            float(getattr(self.config, "gap_vgr_alpha_max", 0.0) or 0.0),
+        )
+        if credit_mode == "paper_outcome" or experiment_mode in {"outcome_single", "outcome_multi"}:
+            alpha = 0.0
+
+        # Score every visited state once. Inputs are detached inside the critic.
+        all_traces = list(baseline_traces) + list(revision_traces)
+        trace_values: dict[int, list[torch.Tensor]] = {}
+        trace_denoise_values: dict[int, list[Optional[torch.Tensor]]] = {}
+        if vgr_debug:
+            raw_state_features = [
+                state.state_feature
+                for trace in all_traces
+                for state in (list(trace.decisions) + list(trace.denoising_actions))
+                if state.state_feature is not None
+            ]
+            stacked_state_features = (
+                torch.stack([feature.float() for feature in raw_state_features])
+                if raw_state_features
+                else self.lm_head.weight.new_zeros((0, self.config.hidden_size)).float()
+            )
+            finite_state_mask = torch.isfinite(stacked_state_features)
+            raw_nonfinite = int((~finite_state_mask).sum().item())
+            raw_elements = int(stacked_state_features.numel())
+            raw_abs_max = float(
+                stacked_state_features.masked_fill(~finite_state_mask, 0.0).abs().max().item()
+            ) if raw_elements else 0.0
+            _gap_stderr(
+                "[VGR critic] "
+                f"step={getattr(self, '_gap_debug_global_step', -1)} "
+                f"states={len(raw_state_features)} nonfinite={raw_nonfinite}/{raw_elements} "
+                f"finite_abs_max={raw_abs_max:.4g}"
+            )
+        for trace in all_traces:
+            values = []
+            for decision in trace.decisions:
+                metadata = decision.metadata_tensor(
+                    device=decision.state_feature.device, dtype=decision.state_feature.dtype
+                )
+                values.append(self.gap_state_value_head(decision.state_feature.unsqueeze(0), metadata.unsqueeze(0))[0])
+            trace_values[id(trace)] = values
+            denoise_values = []
+            for record in trace.denoising_actions:
+                if record.state_feature is None:
+                    denoise_values.append(None)
+                    continue
+                metadata = record.metadata_tensor(device=record.state_feature.device, dtype=record.state_feature.dtype)
+                denoise_values.append(
+                    self.gap_state_value_head(record.state_feature.unsqueeze(0), metadata.unsqueeze(0))[0]
+                )
+            trace_denoise_values[id(trace)] = denoise_values
+
+        av_values = []
+        abar_values = []
+        revision_policy_terms = []
+        for branch_idx in range(num_revision_branches):
+            for row_idx in range(batch_size):
+                trace = revision_traces[branch_idx * batch_size + row_idx]
+                branch_advantage = revision_advantages_tensor[branch_idx, row_idx]
+                if experiment_mode == "immediate_value_multi":
+                    event_advantages = {}
+                    for decision, current_value in zip(trace.decisions, trace_values[id(trace)]):
+                        if decision.executed and decision.post_remask_state_feature is not None:
+                            metadata = decision.metadata_tensor(device=current_value.device, dtype=decision.state_feature.dtype)
+                            post_value = self.gap_state_value_head(
+                                decision.post_remask_state_feature.unsqueeze(0), metadata.unsqueeze(0)
+                            )[0]
+                            event_advantages[decision.checkpoint_index] = post_value.detach() - current_value.detach()
+                else:
+                    event_advantages = delayed_value_advantages(trace, trace_values[id(trace)])
+                for decision in trace.decisions:
+                    logits = self.gap_remask_head.forward_from_features(
+                        decision.candidate_hidden_features,
+                        decision.candidate_confidence_features,
+                        decision.candidate_low_confidence,
+                    )
+                    value_advantage = event_advantages.get(decision.checkpoint_index) if decision.executed else None
+                    revision_policy_terms.append(revision_checkpoint_loss(
+                        logits, decision.sampled_actions, branch_advantage, value_advantage, alpha, value_scope
+                    ))
+                    if value_advantage is not None:
+                        av_values.append(value_advantage)
+                        abar_values.append(branch_advantage.detach() + alpha * value_advantage.detach())
+        revision_policy_loss = (
+            torch.stack(revision_policy_terms).mean()
+            if revision_policy_terms
+            else remask_logits.sum() * 0.0
+        )
+
+        # Uniform per-branch state subsampling; branch-balanced BCE is the default.
+        max_states = int(getattr(self.config, "gap_vgr_max_critic_states_per_branch", 4) or 4)
+        branch_value_batches = []
+        critic_logits = []
+        critic_targets = []
+        sampled_state_counts = []
+        keep_state_count = 0
+        revision_state_count = 0
+        for trace in all_traces:
+            candidate_value_states = list(trace.decisions) + [
+                record for record in trace.denoising_actions if record.state_feature is not None
+            ]
+            sampled_value_states = uniformly_subsample_decisions(candidate_value_states, max_states)
+            sampled_state_counts.append(float(len(sampled_value_states)))
+            per_branch_logits = []
+            per_branch_targets = []
+            for value_state in sampled_value_states:
+                metadata = value_state.metadata_tensor(device=value_state.state_feature.device, dtype=value_state.state_feature.dtype)
+                logit = self.gap_state_value_head(value_state.state_feature.unsqueeze(0), metadata.unsqueeze(0))[0]
+                target = logit.new_tensor(float(trace.terminal_correct))
+                per_branch_logits.append(logit)
+                per_branch_targets.append(target)
+                critic_logits.append(logit)
+                critic_targets.append(target)
+            if per_branch_logits:
+                branch_value_batches.append((torch.stack(per_branch_logits), torch.stack(per_branch_targets)))
+                if trace.is_keep_branch:
+                    keep_state_count += len(per_branch_logits)
+                else:
+                    revision_state_count += len(per_branch_logits)
+        if critic_targets:
+            all_critic_targets = torch.stack(critic_targets).float()
+            value_class_counts = torch.stack(
+                (
+                    all_critic_targets.sum(),
+                    all_critic_targets.new_tensor(float(all_critic_targets.numel()))
+                    - all_critic_targets.sum(),
+                )
+            )
+            # A value-only microbatch contains one problem per rank, so local
+            # branches are often all-positive or all-negative. Aggregate the
+            # label counts before deriving pos_weight; otherwise every rank
+            # silently falls back to 1.0 despite a globally imbalanced batch.
+            if (
+                training_stage == "value_only"
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            ):
+                torch.distributed.all_reduce(value_class_counts, op=torch.distributed.ReduceOp.SUM)
+            value_positive_count, value_negative_count = value_class_counts.unbind()
+            value_pos_weight = all_critic_targets.new_tensor(1.0)
+            value_pos_weight_max = float(
+                getattr(self.config, "gap_vgr_value_pos_weight_max", 1.0) or 1.0
+            )
+            if value_positive_count.item() > 0.0 and value_negative_count.item() > 0.0:
+                value_pos_weight = (value_negative_count / value_positive_count).clamp(
+                    min=1.0, max=value_pos_weight_max
+                )
+            branch_value_losses = [
+                F.binary_cross_entropy_with_logits(
+                    logits.float(), targets.float(), pos_weight=value_pos_weight.detach()
+                )
+                for logits, targets in branch_value_batches
+            ]
+            value_loss = torch.stack(branch_value_losses).mean()
+            value_positive_rate = value_positive_count / (
+                value_positive_count + value_negative_count
+            ).clamp_min(1.0)
+        else:
+            value_loss = self.gap_state_value_head.mlp[-1].weight.sum() * 0.0
+            value_positive_count = value_loss.detach().new_zeros(())
+            value_negative_count = value_loss.detach().new_zeros(())
+            value_positive_rate = value_loss.detach().new_zeros(())
+            value_pos_weight = value_loss.detach().new_ones(())
+        if vgr_debug:
+            critic_tensor = (
+                torch.stack(critic_logits).detach().float()
+                if critic_logits
+                else self.lm_head.weight.new_zeros(1).float()
+            )
+            _gap_stderr(
+                "[VGR critic] "
+                f"step={getattr(self, '_gap_debug_global_step', -1)} "
+                f"logits_finite={int(torch.isfinite(critic_tensor).sum().item())}/{critic_tensor.numel()} "
+                f"value_loss={float(value_loss.detach().float().item())}"
+            )
+
+        revision_weight = float(getattr(self.config, "gap_vgr_revision_loss_weight", 1.0) or 0.0)
+        value_weight = float(getattr(self.config, "gap_vgr_value_loss_weight", 1.0) or 0.0)
+        total_loss = denoise_policy_loss + revision_weight * revision_policy_loss + value_weight * value_loss
+        # Keep the legacy value head loadable but semantically separate.  This
+        # zero edge also keeps strict DDP configurations from treating it as an
+        # unexpectedly unused parameter in VGR mode.
+        total_loss = total_loss + self.gap_value_head.weight.sum() * 0.0
+
+        reference = revision_returns
+        metrics = {
+            "vgr_loss": total_loss.detach(),
+            "vgr_denoise_policy_loss": denoise_policy_value.detach(),
+            "vgr_revision_policy_loss": revision_policy_loss.detach(),
+            "vgr_value_bce": value_loss.detach(),
+            "vgr_value_positive_count": value_positive_count.detach(),
+            "vgr_value_negative_count": value_negative_count.detach(),
+            "vgr_value_positive_rate": value_positive_rate.detach(),
+            "vgr_value_pos_weight": value_pos_weight.detach(),
+            "vgr_value_only_stage": reference.new_tensor(float(training_stage == "value_only")),
+            "vgr_remask_only_stage": reference.new_tensor(float(training_stage == "remask_only")),
+            "vgr_trainable_parameters": reference.new_tensor(
+                float(getattr(self, "_gap_vgr_trainable_parameter_count", 0))
+            ),
+            "vgr_alpha": reference.new_tensor(alpha),
+            "vgr_zero_sigma_group_rate": torch.stack(zero_sigma_flags).mean().detach(),
+            "vgr_return_population_std": torch.stack(sigma_values).mean().detach(),
+            "vgr_revision_cost": torch.stack(revision_cost_values).mean().detach(),
+            "vgr_terminal_gain_vs_keep": torch.stack(terminal_gain_values).mean().detach(),
+            "vgr_rollout_logprob": rollout_logprob.mean().detach(),
+            "vgr_entropy": rollout_entropy.mean().detach(),
+            "vgr_states_per_branch": reference.new_tensor(sum(sampled_state_counts) / max(1, len(sampled_state_counts))),
+            "vgr_keep_state_fraction": reference.new_tensor(keep_state_count / max(1, keep_state_count + revision_state_count)),
+            "vgr_mean_executed_events": reference.new_tensor(sum(len(t.executed_events) for t in revision_traces) / max(1, len(revision_traces))),
+            "vgr_multi_event_branch_rate": reference.new_tensor(sum(len(t.executed_events) > 1 for t in revision_traces) / max(1, len(revision_traces))),
+        }
+        if sampled_kl is not None:
+            metrics.update({
+                "vgr_kl": sampled_kl.mean().detach(),
+                "vgr_kl_penalty": (sampled_kl * kl_coef).mean().detach(),
+                "vgr_actor_logp": actor_logprob.mean().detach(),
+                "vgr_ref_logp": reference_logprob.mean().detach(),
+            })
+        metrics.update(denoise_replay_metrics)
+        segment_lengths = [
+            float(segment.checkpoint_length)
+            for trace in revision_traces
+            for segment in build_revision_segments(trace)
+            if segment.endpoint is not None
+        ]
+        segment_length_tensor = reference.new_tensor(segment_lengths or [0.0])
+        av_tensor = torch.stack([value.detach().float() for value in av_values]) if av_values else reference.new_zeros(1)
+        metrics.update({
+            "vgr_segments_per_branch": reference.new_tensor(
+                sum(len(build_revision_segments(trace)) for trace in revision_traces) / max(1, len(revision_traces))
+            ),
+            "vgr_segment_length_mean": segment_length_tensor.mean().detach(),
+            "vgr_segment_length_std": segment_length_tensor.std(unbiased=False).detach(),
+            "vgr_av_positive_rate": av_tensor.gt(0).float().mean().detach(),
+            "vgr_av_negative_rate": av_tensor.lt(0).float().mean().detach(),
+        })
+        metrics.update(tensor_scale_metrics(revision_advantages_tensor.reshape(-1).unbind(), "vgr_ar", reference))
+        metrics.update(tensor_scale_metrics(av_values, "vgr_av", reference))
+        metrics.update(tensor_scale_metrics([value * alpha for value in av_values], "vgr_alpha_av", reference))
+        metrics.update(tensor_scale_metrics(abar_values, "vgr_abar", reference))
+        # Fixed-H delayed probes use the H-th denoising checkpoint after an
+        # executed revision and exclude segments interrupted by another event.
+        for horizon in (2, 4, 8):
+            horizon_advantages = []
+            for trace in revision_traces:
+                decision_values = trace_values[id(trace)]
+                denoise_values = trace_denoise_values[id(trace)]
+                events = trace.executed_events
+                for event_index, event in enumerate(events):
+                    endpoint_index = event.denoising_action_offset + horizon - 1
+                    if endpoint_index >= len(denoise_values):
+                        continue
+                    if event_index + 1 < len(events) and events[event_index + 1].denoising_action_offset <= endpoint_index:
+                        continue
+                    endpoint_value = denoise_values[endpoint_index]
+                    if endpoint_value is None:
+                        continue
+                    current_index = next(
+                        index for index, decision in enumerate(trace.decisions) if decision is event
+                    )
+                    horizon_advantages.append(endpoint_value.detach() - decision_values[current_index].detach())
+            metrics.update(tensor_scale_metrics(horizon_advantages, f"vgr_av_h{horizon}", reference))
+        if critic_logits:
+            logits_tensor = torch.stack(critic_logits).float()
+            targets_tensor = torch.stack(critic_targets).float()
+            values_tensor = logits_tensor.sigmoid()
+            correct_mask = targets_tensor.eq(1.0)
+            incorrect_mask = ~correct_mask
+            correct_mean = values_tensor[correct_mask].mean() if correct_mask.any() else values_tensor.new_tensor(0.0)
+            incorrect_mean = values_tensor[incorrect_mask].mean() if incorrect_mask.any() else values_tensor.new_tensor(0.0)
+            if correct_mask.any() and incorrect_mask.any():
+                correct_values = values_tensor[correct_mask]
+                incorrect_values = values_tensor[incorrect_mask]
+                pairwise_delta = correct_values[:, None] - incorrect_values[None, :]
+                pairwise_accuracy = (
+                    pairwise_delta.gt(0).float() + 0.5 * pairwise_delta.eq(0).float()
+                ).mean()
+            else:
+                pairwise_accuracy = values_tensor.new_tensor(0.5)
+            metrics.update({
+                "vgr_value_brier": (values_tensor - targets_tensor).pow(2).mean().detach(),
+                "vgr_value_correct_mean": correct_mean.detach(),
+                "vgr_value_incorrect_mean": incorrect_mean.detach(),
+                "vgr_value_outcome_sep_mean_gap": (correct_mean - incorrect_mean).detach(),
+                "vgr_value_pairwise_accuracy": pairwise_accuracy.detach(),
+            })
+        return total_loss, metrics
+
     def _compute_gap_grpo_loss(
         self,
         clean_input_ids: torch.LongTensor,
@@ -2948,6 +3915,18 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         rollout_confidence_threshold: float,
         target_scope_mask: torch.BoolTensor,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if bool(getattr(self.config, "gap_vgr_enable", False)):
+            return self._compute_gap_vgr_loss(
+                clean_input_ids=clean_input_ids,
+                labels=labels,
+                position_ids=position_ids,
+                num_tokens=num_tokens,
+                remask_logits=remask_logits,
+                gap_outputs=gap_outputs,
+                rollout_strategy=rollout_strategy,
+                rollout_confidence_threshold=rollout_confidence_threshold,
+                target_scope_mask=target_scope_mask,
+            )
         grpo_weight = float(getattr(self.config, "gap_grpo_loss_weight", 0.0) or 0.0)
         num_samples = int(getattr(self.config, "gap_grpo_num_samples", 0) or 0)
         if grpo_weight <= 0.0 or num_samples <= 0:
@@ -2958,7 +3937,15 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         if use_eval_rollout_actions:
             batch_size = clean_input_ids.shape[0]
             entropy_coef = float(getattr(self.config, "gap_grpo_entropy_coef", 0.0) or 0.0)
+            advantage_mode = resolve_grpo_advantage_mode(self.config)
             use_baseline_branch = bool(getattr(self.config, "gap_grpo_use_baseline_branch", True))
+            if advantage_mode == "shared":
+                use_baseline_branch = False
+            elif advantage_mode == "separate":
+                use_baseline_branch = True
+            denoising_policy_weight = float(
+                getattr(self.config, "gap_grpo_denoising_policy_weight", 0.0) or 0.0
+            )
             terminal_weight = float(getattr(self.config, "gap_grpo_terminal_reward_weight", 1.0) or 1.0)
             format_weight = float(getattr(self.config, "gap_grpo_format_reward_weight", 0.0) or 0.0)
             remask_penalty = float(getattr(self.config, "gap_grpo_remask_penalty", 0.0) or 0.0)
@@ -3058,7 +4045,8 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                             pred_text = self._decode_gap_response_tokens(sampled_terminal[flat_idx][sampled_eval_target_mask[flat_idx]])
                             sampled_format_reward[branch_idx, row_idx] = 1.0 if self._extract_gap_boxed_answer(pred_text) else 0.0
 
-            rewards = terminal_weight * sampled_terminal_reward + format_weight * sampled_format_reward - remask_penalty * remask_rate
+            denoising_rewards = terminal_weight * sampled_terminal_reward + format_weight * sampled_format_reward
+            rewards = denoising_rewards - remask_penalty * remask_rate
             if use_baseline_branch:
                 assert baseline_terminal_reward is not None and baseline_format_reward is not None
                 baseline_reward = terminal_weight * baseline_terminal_reward + format_weight * baseline_format_reward
@@ -3087,17 +4075,39 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                     chunk_size=kl_chunk_size,
                 ).view(num_samples, batch_size)
                 sampled_kl = (actor_logprob - reference_logprob).clamp_min(0.0)
-                rewards = rewards - kl_coef * sampled_kl.detach()
+                kl_penalty = kl_coef * sampled_kl.detach()
+                rewards = rewards - kl_penalty
+                denoising_rewards = denoising_rewards - kl_penalty
             else:
                 actor_logprob = None
                 reference_logprob = None
                 sampled_kl = None
             reward_gain = rewards - baseline_reward.unsqueeze(0) if baseline_reward is not None else rewards
-            advantages, reward_std = self._compute_gap_group_advantages(
+            legacy_group_advantages, reward_std = self._compute_gap_group_advantages(
                 rewards=rewards,
                 baseline_reward=baseline_reward,
                 advantage_eps=advantage_eps,
             )
+            shared_group_advantages, _ = self._compute_gap_group_advantages(
+                rewards=rewards,
+                baseline_reward=None,
+                advantage_eps=advantage_eps,
+            )
+            denoising_group_advantages, _ = self._compute_gap_group_advantages(
+                rewards=denoising_rewards,
+                baseline_reward=None,
+                advantage_eps=advantage_eps,
+            )
+            if advantage_mode == "legacy":
+                denoising_advantages = legacy_group_advantages
+                remasking_advantages = legacy_group_advantages
+            else:
+                denoising_advantages, remasking_advantages = select_grpo_action_advantages(
+                    mode=advantage_mode,
+                    shared_group_advantages=shared_group_advantages,
+                    denoising_group_advantages=denoising_group_advantages,
+                    keep_relative_remasking_advantages=reward_gain,
+                )
             current_logprob_per_batch, current_entropy_per_batch = self._compute_gap_current_remask_action_logprob(
                 remask_logits=remask_logits,
                 masked_indices=masked_indices,
@@ -3105,16 +4115,39 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                 sampled_full=sampled_full,
                 sample_prob_eps=float(getattr(self.config, "gap_grpo_sample_prob_eps", 1e-4) or 1e-4),
             )
-            valid_advantage_mask = advantages.ne(0.0)
+            valid_advantage_mask = remasking_advantages.ne(0.0)
             if valid_advantage_mask.any():
-                policy_terms = -(advantages.detach() * current_logprob_per_batch)
+                policy_terms = -(remasking_advantages.detach() * current_logprob_per_batch)
                 policy_loss = policy_terms[valid_advantage_mask].mean()
                 entropy_loss = current_entropy_per_batch.mean()
             else:
                 policy_loss = current_logprob_per_batch.sum() * 0.0
                 entropy_loss = current_entropy_per_batch.sum() * 0.0
             entropy_bonus = current_entropy_per_batch.mean()
+            valid_denoising_advantage_mask = denoising_advantages.ne(0.0)
+            if denoising_policy_weight > 0.0 and valid_denoising_advantage_mask.any():
+                denoise_position_flat = position_ids.unsqueeze(0).repeat(num_samples, 1, 1).view(
+                    num_samples * batch_size, -1
+                )
+                denoise_position_flat = self._extend_gap_position_ids_to_length(
+                    denoise_position_flat,
+                    sampled_terminal.shape[1],
+                )
+                denoising_logprob = self._compute_gap_sequence_logprob_means(
+                    model=self,
+                    input_ids=sampled_terminal,
+                    position_ids=denoise_position_flat,
+                    target_scope_mask=sampled_eval_target_mask,
+                    require_grad=True,
+                    chunk_size=1,
+                ).view(num_samples, batch_size)
+                denoising_policy_terms = -(denoising_advantages.detach() * denoising_logprob)
+                denoising_policy_loss = denoising_policy_terms[valid_denoising_advantage_mask].mean()
+            else:
+                denoising_logprob = current_logprob_per_batch.sum() * 0.0
+                denoising_policy_loss = current_logprob_per_batch.sum() * 0.0
             total_loss = grpo_weight * (policy_loss - entropy_coef * entropy_loss)
+            total_loss = total_loss + denoising_policy_weight * denoising_policy_loss
             total_loss = total_loss + remask_logits.sum() * 0.0 + self.gap_value_head(grpo_hidden_states[:1]).sum() * 0.0
             if use_baseline_branch:
                 assert baseline_eval_target_mask is not None and baseline_terminal is not None
@@ -3161,15 +4194,24 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             zero_metric = rewards.new_tensor(0.0)
             metrics = {
                 "grpo_reward": rewards.mean().detach(),
+                "grpo_denoising_reward": denoising_rewards.mean().detach(),
                 "grpo_terminal_reward": sampled_terminal_reward.mean().detach(),
                 "grpo_reward_gain": reward_gain.mean().detach(),
                 "grpo_reward_std": reward_std.mean().detach(),
-                "grpo_group_advantage_abs": advantages.abs().mean().detach(),
+                "grpo_group_advantage_abs": legacy_group_advantages.abs().mean().detach(),
+                "grpo_denoising_advantage_abs": denoising_advantages.abs().mean().detach(),
+                "grpo_remasking_advantage_abs": remasking_advantages.abs().mean().detach(),
+                "grpo_advantage_mode_shared": rewards.new_tensor(float(advantage_mode == "shared")),
+                "grpo_advantage_mode_separate": rewards.new_tensor(float(advantage_mode == "separate")),
                 "grpo_value": grpo_hidden_states.new_tensor(0.0),
                 "grpo_value_advantage_abs": reward_gain.abs().mean().detach(),
                 "grpo_value_loss": reward_gain.pow(2).mean().detach(),
                 "grpo_entropy": entropy_bonus.detach(),
                 "grpo_policy_active_rate": valid_advantage_mask.to(torch.float32).mean().detach(),
+                "grpo_denoising_policy_loss": denoising_policy_loss.detach(),
+                "grpo_denoising_policy_weight": rewards.new_tensor(denoising_policy_weight),
+                "grpo_denoising_policy_active_rate": valid_denoising_advantage_mask.to(torch.float32).mean().detach(),
+                "grpo_denoising_logprob": denoising_logprob.mean().detach(),
                 "grpo_rollout_logprob": logprob_per_batch.mean().detach(),
                 "grpo_current_logprob": current_logprob_per_batch.mean().detach(),
                 "grpo_branch_correct_rate": sampled_terminal_reward.mean().detach(),
@@ -3217,7 +4259,15 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         advantage_eps = float(getattr(self.config, "gap_grpo_advantage_eps", 1e-4) or 1e-4)
         value_loss_weight = float(getattr(self.config, "gap_grpo_value_loss_weight", 0.0) or 0.0)
         value_baseline_weight = float(getattr(self.config, "gap_grpo_value_baseline_weight", 0.0) or 0.0)
+        advantage_mode = resolve_grpo_advantage_mode(self.config)
         use_baseline_branch = bool(getattr(self.config, "gap_grpo_use_baseline_branch", True))
+        if advantage_mode == "shared":
+            use_baseline_branch = False
+        elif advantage_mode == "separate":
+            use_baseline_branch = True
+        denoising_policy_weight = float(
+            getattr(self.config, "gap_grpo_denoising_policy_weight", 0.0) or 0.0
+        )
         rollout_temperature = float(getattr(self.config, "gap_grpo_rollout_temperature", 0.0) or 0.0)
         rollout_top_k = int(getattr(self.config, "gap_grpo_rollout_top_k", 0) or 0)
         rollout_top_p = float(getattr(self.config, "gap_grpo_rollout_top_p", 1.0) or 1.0)
@@ -3361,11 +4411,11 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
 
         _mark("reward_start")
         remask_rate = sampled_full.to(torch.float32).sum(dim=-1) / candidate_counts_per_batch.unsqueeze(0)
-        rewards = (
+        denoising_rewards = (
             terminal_weight * sampled_terminal_reward
             + format_weight * sampled_format_reward
-            - remask_penalty * remask_rate
         )
+        rewards = denoising_rewards - remask_penalty * remask_rate
         if use_baseline_branch:
             assert baseline_terminal_reward is not None and baseline_format_reward is not None
             baseline_reward = (
@@ -3394,7 +4444,9 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                 chunk_size=kl_chunk_size,
             ).view(num_samples, batch_size)
             sampled_kl = (actor_logprob - reference_logprob).clamp_min(0.0)
-            rewards = rewards - kl_coef * sampled_kl.detach()
+            kl_penalty = kl_coef * sampled_kl.detach()
+            rewards = rewards - kl_penalty
+            denoising_rewards = denoising_rewards - kl_penalty
         else:
             actor_logprob = None
             reference_logprob = None
@@ -3402,19 +4454,41 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
 
         reward_gain = rewards - baseline_reward.unsqueeze(0) if baseline_reward is not None else rewards
         _mark("reward_end")
-        group_advantages, reward_std = self._compute_gap_group_advantages(
+        legacy_group_advantages, reward_std = self._compute_gap_group_advantages(
             rewards=rewards,
             baseline_reward=baseline_reward,
             advantage_eps=advantage_eps,
         )
+        shared_group_advantages, _ = self._compute_gap_group_advantages(
+            rewards=rewards,
+            baseline_reward=None,
+            advantage_eps=advantage_eps,
+        )
+        denoising_group_advantages, _ = self._compute_gap_group_advantages(
+            rewards=denoising_rewards,
+            baseline_reward=None,
+            advantage_eps=advantage_eps,
+        )
         critic_advantages = reward_gain - value_per_batch.detach().unsqueeze(0)
-        if value_baseline_weight > 0.0:
-            blend_weight = max(0.0, min(1.0, value_baseline_weight))
-            advantages = (1.0 - blend_weight) * group_advantages + blend_weight * critic_advantages
+        if advantage_mode == "legacy":
+            if value_baseline_weight > 0.0:
+                blend_weight = max(0.0, min(1.0, value_baseline_weight))
+                remasking_advantages = (
+                    (1.0 - blend_weight) * legacy_group_advantages
+                    + blend_weight * critic_advantages
+                )
+            else:
+                remasking_advantages = legacy_group_advantages
+            if num_samples == 1:
+                remasking_advantages = critic_advantages if value_baseline_weight > 0.0 else reward_gain
+            denoising_advantages = legacy_group_advantages
         else:
-            advantages = group_advantages
-        if num_samples == 1:
-            advantages = critic_advantages if value_baseline_weight > 0.0 else reward_gain
+            denoising_advantages, remasking_advantages = select_grpo_action_advantages(
+                mode=advantage_mode,
+                shared_group_advantages=shared_group_advantages,
+                denoising_group_advantages=denoising_group_advantages,
+                keep_relative_remasking_advantages=reward_gain,
+            )
 
         self._maybe_capture_gap_branch_debug(
             clean_input_ids=clean_input_ids,
@@ -3444,9 +4518,9 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         any_win_rate = (reward_gain > 0).any(dim=0).to(torch.float32).mean()
         any_lose_rate = (reward_gain < 0).any(dim=0).to(torch.float32).mean()
 
-        valid_advantage_mask = advantages.ne(0.0)
+        valid_advantage_mask = remasking_advantages.ne(0.0)
         if valid_advantage_mask.any():
-            policy_terms = -(advantages.detach() * logprob_per_batch)
+            policy_terms = -(remasking_advantages.detach() * logprob_per_batch)
             policy_loss = policy_terms[valid_advantage_mask].mean()
             entropy_loss = entropy_per_batch.mean()
         else:
@@ -3454,22 +4528,47 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             entropy_loss = entropy_per_batch.sum() * 0.0
         entropy_bonus = entropy_per_batch.mean()
         value_loss = ((value_per_batch.unsqueeze(0) - reward_gain.detach()) ** 2).mean()
+        valid_denoising_advantage_mask = denoising_advantages.ne(0.0)
+        if denoising_policy_weight > 0.0 and valid_denoising_advantage_mask.any():
+            denoising_logprob = self._compute_gap_sequence_logprob_means(
+                model=self,
+                input_ids=sampled_terminal,
+                position_ids=position_flat,
+                target_scope_mask=target_scope_flat,
+                require_grad=True,
+                chunk_size=1,
+            ).view(num_samples, batch_size)
+            denoising_policy_terms = -(denoising_advantages.detach() * denoising_logprob)
+            denoising_policy_loss = denoising_policy_terms[valid_denoising_advantage_mask].mean()
+        else:
+            denoising_logprob = logprob_per_batch.sum() * 0.0
+            denoising_policy_loss = logprob_per_batch.sum() * 0.0
         total_loss = grpo_weight * (policy_loss - entropy_coef * entropy_loss)
+        total_loss = total_loss + denoising_policy_weight * denoising_policy_loss
         if value_loss_weight > 0.0:
             total_loss = total_loss + value_loss_weight * value_loss
         else:
             total_loss = total_loss + value_loss * 0.0
         metrics = {
             "grpo_reward": rewards.mean().detach(),
+            "grpo_denoising_reward": denoising_rewards.mean().detach(),
             "grpo_terminal_reward": sampled_terminal_reward.mean().detach(),
             "grpo_reward_gain": reward_gain.mean().detach(),
             "grpo_reward_std": reward_std.mean().detach(),
-            "grpo_group_advantage_abs": group_advantages.abs().mean().detach(),
+            "grpo_group_advantage_abs": legacy_group_advantages.abs().mean().detach(),
+            "grpo_denoising_advantage_abs": denoising_advantages.abs().mean().detach(),
+            "grpo_remasking_advantage_abs": remasking_advantages.abs().mean().detach(),
+            "grpo_advantage_mode_shared": rewards.new_tensor(float(advantage_mode == "shared")),
+            "grpo_advantage_mode_separate": rewards.new_tensor(float(advantage_mode == "separate")),
             "grpo_value": value_per_batch.mean().detach(),
             "grpo_value_advantage_abs": critic_advantages.abs().mean().detach(),
             "grpo_value_loss": value_loss.detach(),
             "grpo_entropy": entropy_bonus.detach(),
             "grpo_policy_active_rate": valid_advantage_mask.to(torch.float32).mean().detach(),
+            "grpo_denoising_policy_loss": denoising_policy_loss.detach(),
+            "grpo_denoising_policy_weight": rewards.new_tensor(denoising_policy_weight),
+            "grpo_denoising_policy_active_rate": valid_denoising_advantage_mask.to(torch.float32).mean().detach(),
+            "grpo_denoising_logprob": denoising_logprob.mean().detach(),
             "grpo_branch_correct_rate": sampled_terminal_reward.mean().detach(),
             "grpo_branch_positive_rate": branch_positive_rate.detach(),
             "grpo_branch_negative_rate": branch_negative_rate.detach(),
@@ -4137,7 +5236,8 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                     proposal_sec = 0.0
                 if "streaming_slot_indices" in training_batch:
                     self.advance_puma_streaming_state(training_batch, proposal_scores_full)
-                weighted_diffusion_loss = diffusion_loss * diffusion_loss_weight
+                vgr_enabled = bool(getattr(self.config, "gap_vgr_enable", False))
+                weighted_diffusion_loss = diffusion_loss * (0.0 if vgr_enabled else diffusion_loss_weight)
                 loss = weighted_diffusion_loss
                 loss_metrics = {"rollout_depth": rollout_depth_metric}
                 streaming_refills_metric = training_batch.get("streaming_refills")
@@ -4198,7 +5298,11 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                             int(gap_outputs.full_candidate_mask.sum().item()) if getattr(gap_outputs, "full_candidate_mask", None) is not None else -1,
                         )
                     remask_loss = gap_outputs.remask_loss
-                    loss = loss + remask_loss
+                    # Strict VGR replaces the legacy supervised remask and
+                    # diffusion objectives with L_d/L_r/L_v.  The legacy path
+                    # is unchanged when the feature gate is false.
+                    if not vgr_enabled:
+                        loss = loss + remask_loss
                     loss_metrics["diffusion_loss"] = diffusion_loss.detach()
                     loss_metrics["weighted_diffusion_loss"] = weighted_diffusion_loss.detach()
                     loss_metrics["remask_loss"] = remask_loss.detach()
@@ -4224,7 +5328,11 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                     skip_long_target = max_grpo_target_tokens > 0 and max_target_tokens > max_grpo_target_tokens
                     skip_long_valid = max_grpo_valid_tokens > 0 and max_valid_tokens > max_grpo_valid_tokens
                     if skip_long_target or skip_long_valid:
-                        grpo_loss = remask_logits.sum() * 0.0 + self.gap_value_head(hidden_states[:1]).sum() * 0.0
+                        grpo_loss = (
+                            remask_logits.sum() * 0.0
+                            + self.gap_value_head(hidden_states[:1]).sum() * 0.0
+                            + self.gap_state_value_head.mlp[-1].weight.sum() * 0.0
+                        )
                         grpo_metrics = {
                             "grpo_skipped_long_batch": hidden_states.new_tensor(1.0),
                             "grpo_max_target_tokens": hidden_states.new_tensor(float(max_target_tokens)),
@@ -4293,6 +5401,9 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
                 else:
                     loss_metrics["diffusion_loss"] = diffusion_loss.detach()
                     loss_metrics["weighted_diffusion_loss"] = weighted_diffusion_loss.detach()
+                # The VGR critic exists on legacy models for checkpoint
+                # compatibility but must not affect gate-off behavior.
+                loss = loss + sum(parameter.sum() * 0.0 for parameter in self.gap_state_value_head.parameters())
                 self._last_loss_metrics = loss_metrics
             elif getattr(self.config, "gap_enable", False):
                 raise ValueError(f'Unsupported GAP training batch mode: {training_batch.get("gap_training_mode")}')
