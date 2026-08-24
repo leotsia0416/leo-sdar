@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -34,16 +35,18 @@ class TrainLauncherTest(unittest.TestCase):
         self.assertTrue(config["gap_grpo_use_baseline_branch"])
 
     def test_checkpoint_is_weights_only(self):
-        checkpoint = train_launcher.REPO_ROOT / "checkpoint" / "vgr_smoke_291499" / "checkpoint-1"
-        if not checkpoint.is_dir():
-            self.skipTest("representative checkpoint is not available")
-        with patch.dict(os.environ, {}, clear=True):
-            config, _, _, _ = train_launcher._load_effective_config(
-                self._args("shared_advantage", str(checkpoint))
-            )
+        with tempfile.TemporaryDirectory() as temporary:
+            checkpoint = Path(temporary) / "checkpoint-1"
+            checkpoint.mkdir()
+            (checkpoint / "model.safetensors").touch()
 
-        self.assertEqual(Path(config["model_name_or_path"]), checkpoint.resolve())
-        self.assertEqual(Path(config["model_code_path"]), train_launcher.CANONICAL_MODEL_CODE.resolve())
+            with patch.dict(os.environ, {}, clear=True):
+                config, _, _, _ = train_launcher._load_effective_config(
+                    self._args("shared_advantage", str(checkpoint))
+                )
+
+            self.assertEqual(Path(config["model_name_or_path"]), checkpoint.resolve())
+            self.assertEqual(Path(config["model_code_path"]), train_launcher.CANONICAL_MODEL_CODE.resolve())
 
     def test_legacy_checkpoint_path_is_rejected(self):
         with patch.dict(os.environ, {"TRAIN_CHECKPOINT_PATH": "checkpoint/old"}, clear=True):
