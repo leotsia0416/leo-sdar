@@ -1,100 +1,94 @@
-<div align="center">
+# DRPO: SDAR-1.7B Training
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](./LICENSE) [![Website: SDAR](https://img.shields.io/badge/Website-SDAR-blue)](https://jetastra.github.io/SDAR/) [![HuggingFace: Models](https://img.shields.io/badge/HuggingFace-Models-yellow)](https://huggingface.co/collections/JetLM/sdar-689b1b6d392a4eeb2664f8ff) [![Technical Report: Arxiv](https://img.shields.io/badge/Technical%20Report-Arxiv-red)](https://arxiv.org/abs/2510.06303)
+This repository contains the code and configuration needed to reproduce our
+SDAR-1.7B training experiments. It intentionally focuses on training the
+1.7B model; upstream model-zoo, serving, and general inference documentation
+is outside the scope of this README.
 
-</div>
+## Training routes
 
-We introduce SDAR (Synergy of Diffusion and AutoRegression), a large-scale diffusion language model that unites the complementary strengths of autoregressive and discrete diffusion modeling. By merging the training efficiency of autoregressive methods with the highly parallel decoding ability of diffusion models, SDAR delivers performance competitive with state-of-the-art open-source AR models. It sets a new standard as the most powerful diffusion-based language model to date—particularly excelling as a generalist model with strong specialist capabilities. 
+All routes use one canonical Python implementation. Route-specific behavior is
+selected by a small YAML file; model code is not copied for each experiment.
 
-Highlights:
-- 🚀 Low-Cost AR-to-BlockDiffusion
-- ⚡ 2-4× Faster Inference 
-- 🧠 Advanced performance on science reasoning bechmarks (e.g., GPQA and ChemBench)
+| Route | Advantage behavior | Configuration |
+| --- | --- | --- |
+| `shared_advantage` | Denoising and remasking share one group-normalized advantage. The KEEP baseline branch is disabled. | [`script/config/shared_advantage.yaml`](script/config/shared_advantage.yaml) |
+| `separate_advantage` | Denoising and remasking receive separately computed advantages. The remasking signal is measured relative to a KEEP baseline branch. | [`script/config/separate_advantage.yaml`](script/config/separate_advantage.yaml) |
+| `legacy` | Preserves the historical fixed-threshold training recipe. | [`script/config/legacy.yaml`](script/config/legacy.yaml) |
 
-**SDAR is still an early experimental state, we are actively developing more systematic and warmly welcome collaborations in this direction.**
+The shared and separate routes inherit the same base configuration, making
+their route-level difference explicit. The legacy route inherits its original
+recipe and is therefore not a hyperparameter-matched comparison.
 
-## 🔥 News
-- [2025-10-29] We have open-sourced our downstream task fine-tuning framework, powered by  [LlamaFactory](https://github.com/hinhio/LLaMA-Factory). It provides a powerful and user-friendly toolkit for adapting SDAR to your specific needs 🛠️.
-- [2025-10-10]  We've implemented an industrial-grade inference solution for SDAR models on the [lmdeploy framework](https://github.com/InternLM/lmdeploy), providing robust and efficient deployment infrastructure for production environments 🚀.
-- [2025-09-09] We’ve open-sourced the weights for models with various block sizes. Alongside our default model (block size=4), you can now find models with block sizes of 8, 16, 32, 64 on the Hugging Face 🤗.
-- [2025-08-18] We’ve open-sourced the weights for our [SDAR-30B-A3B-Sci](https://huggingface.co/JetLM/SDAR-30B-A3B-Sci) model — now available on Hugging Face 🤗.
-- [2025-08-13] We’ve released the inference code for SDAR models, including a built-in script and a third-party inference engine [JetEngine](https://github.com/Labman42/JetEngine) 🚀.
-- [2025-07-20] We’ve open-sourced the weights for our [1.7B](https://huggingface.co/JetLM/SDAR-1.7B-Chat), [4B](https://huggingface.co/JetLM/SDAR-4B-Chat), [8B](https://huggingface.co/JetLM/SDAR-8B-Chat) dense models, along with our [30B](https://huggingface.co/JetLM/SDAR-30B-A3B-Chat) MoE model — now available on Hugging Face 🤗.
+## 1. Install everything from a fresh server
 
-## 📑 Contents
-- [SDAR: A Synergistic Diffusion–AutoRegression Paradigm for Scalable Sequence Generation](https://github.com/JetAstra/SDAR)
-  - [🔥 News](#-news)
-  - [⚙️ Usage](#-usage)
-    - [Environment Setup](#environment-setup)
-    - [Training](#training)
-    - [Inference](#inference)
-  - [📊 Preliminary Experiments](#-preliminary-experiments)
-    - [Part I: Scaling the Qwen3 Series with SDAR for General (Non-Reasoning) Tasks](#part-i-scaling-the-qwen3-series-with-sdar-for-general-non-reasoning-tasks)
-    - [Part II: Applying SDAR to Qwen3-30B-MoE for Reasoning Benchmarks](#part-ii-applying-sdar-to-qwen3-30b-moe-for-reasoning-benchmarks)
-  - [🗂️ Model Zoo](#-model-zoo)
-  - [🚩 Roadmap](#-roadmap)
-  - [🤝 Core Contributors](#-core-contributors)
-  - [👏 Acknowledge](#-acknowledge)
-  - [📬 Contact](#-contact)
-  - [🔬 Citation](#-citation)
-  - [⭐️ Star History](#-star-history)
+Requirements:
 
+- Linux x86-64
+- a system Python 3.9 or newer
+- internet access to PyPI and Hugging Face
+- an NVIDIA driver compatible with the CUDA 12.8 PyTorch runtime
+- a Slurm cluster for the checked-in multi-node launch script
+- enough storage for the environment, the 3.8 GB base model, training data,
+  and generated checkpoints
 
-## ⚙️ Usage
-
-### Environment Setup
-
-This fork provides a reproducible one-command setup for the SDAR training
-stack. From a fresh Linux x86-64 server with Python 3.9 or newer:
+Clone the repository and run the one-command setup from its root:
 
 ```bash
-git clone https://github.com/leotsia0416/leo-sdar.git
-cd leo-sdar
+git clone https://github.com/leotsia0416/DRPO.git
+cd DRPO
 python3 setup.py
 ```
 
-The first setup needs internet access and enough disk space for the locked
-Python environment, the approximately 3.8 GB base model, and the generated
-training dataset. An NVIDIA driver compatible with the pinned CUDA 12.8
-PyTorch runtime is required for training. Setup may run on a login node without
-a visible GPU; in that case the GPU smoke check is deferred until a GPU node is
-used.
+No preinstalled Conda or uv environment is required. `setup.py`:
 
-The setup script bootstraps a pinned `uv`, creates `.venv-sdar` with Python
-3.11.15, installs the complete locked dependency graph, and verifies CUDA,
-PyTorch, Transformers, FlashAttention, and every training route. Missing model
-weights/tokenizer files are downloaded from `JetLM/SDAR-1.7B-Chat`, and the
-7,500-example MATH training set is reconstructed from a pinned public dataset
-revision. Repository model Python files are never downloaded or overwritten.
+1. installs a project-local, pinned uv bootstrap;
+2. creates `.venv-sdar` with Python 3.11.15;
+3. installs the complete locked dependency set;
+4. downloads the pinned `JetLM/SDAR-1.7B-Chat` tensor/tokenizer assets;
+5. builds the pinned 7,500-example MATH training dataset;
+6. validates all three routes and runs the core tests.
+
+Setup may be run on a login node without a visible GPU; GPUs are required only
+when the training job starts.
 
 The main pinned versions are:
 
 | Component | Version |
 | --- | --- |
 | Python | 3.11.15 |
-| PyTorch | 2.8.0+cu128 |
+| uv | 0.11.18 |
+| PyTorch | 2.8.0 + CUDA 12.8 |
 | Transformers | 4.52.4 |
 | FlashAttention | 2.8.3 |
 | DeepSpeed | 0.16.9 |
 
-See [environment/README.md](./environment/README.md) for the lock-file layout
-and environment maintenance instructions.
+The full dependency graph is recorded in
+[`environment/requirements.lock`](environment/requirements.lock). See
+[`environment/README.md`](environment/README.md) for environment maintenance
+details.
 
-### Training
+## 2. Configure Slurm resources
 
-All new jobs enter through `script/training.sh`. Before submitting on a new
-cluster, edit its `#SBATCH` account, partition, GPU, time, and email directives.
-Submit from the repository root so relative log and environment paths resolve
-correctly.
+[`script/training.sh`](script/training.sh) is the primary training shell entry
+point. Its checked-in defaults request two nodes with eight H200 GPUs per node.
+Before using another cluster, edit the `#SBATCH` account, partition, node/GPU,
+time, log, and email fields at the top of that file.
 
-Three independent training routes share the same canonical Python
-implementation:
+Run all commands below from the repository root. Relative paths in the launcher
+assume that working directory.
 
-| Route | Advantage behavior | Config |
-| --- | --- | --- |
-| `shared_advantage` | Denoising and remasking share one normalized advantage | `script/config/shared_advantage.yaml` |
-| `separate_advantage` | Denoising and remasking use separately computed advantages | `script/config/separate_advantage.yaml` |
-| `legacy` | Preserves the original fixed-threshold behavior | `script/config/legacy.yaml` |
+You can validate a route without starting distributed workers:
+
+```bash
+.venv-sdar/bin/python script/train_launcher.py shared_advantage --validate-only
+.venv-sdar/bin/python script/train_launcher.py separate_advantage --validate-only
+.venv-sdar/bin/python script/train_launcher.py legacy --validate-only
+```
+
+## 3. Start training
+
+Submit exactly one route name:
 
 ```bash
 sbatch script/training.sh shared_advantage
@@ -102,9 +96,36 @@ sbatch script/training.sh separate_advantage
 sbatch script/training.sh legacy
 ```
 
-Route YAML files use `extends`, so common optimizer, rollout, dataset, and
-checkpoint settings remain in one base config. Override a value without editing
-the YAML:
+For the shared and separate routes, the common default training setup is:
+
+| Setting | Default |
+| --- | --- |
+| Base model | `SDAR-1.7B-Chat` |
+| Fine-tuning | Full parameters |
+| Dataset | 7,500-example MATH train set |
+| Sequence cutoff | 2,048 tokens |
+| Block length | 4 |
+| Rollout steps | 3 |
+| Rollout confidence threshold | 0.95 |
+| Reveal ratio | 0.25 |
+| Remask threshold | 0.50 |
+| GRPO samples | 8 |
+| GRPO loss weight | 0.35 |
+| Denoising policy weight | 0.05 |
+| KL coefficient | 0.02 |
+| Rollout sampling | temperature 0.7, top-p 0.95 |
+| Per-device batch size | 1 |
+| Gradient accumulation | 4 |
+| Learning rate | 1.5e-6 |
+| Epochs | 2 |
+| Precision | BF16 |
+| Checkpoint interval | 25 steps |
+| Retained checkpoints | 2 |
+
+These defaults live in
+[`script/config/training_advantage.yaml`](script/config/training_advantage.yaml).
+For a lasting experiment definition, edit or add a YAML recipe. For a one-off
+change, pass one or more `--set key=value` arguments:
 
 ```bash
 sbatch script/training.sh separate_advantage \
@@ -112,269 +133,88 @@ sbatch script/training.sh separate_advantage \
   --set gap_grpo_num_samples=4
 ```
 
-Initialize from an existing checkpoint's tensors with a fresh optimizer:
+Route invariants are enforced by the launcher, so an accidental command-line
+override cannot silently turn the shared route into the separate route or vice
+versa.
+
+To initialize model weights from an earlier checkpoint while starting a fresh
+optimizer and scheduler:
 
 ```bash
 sbatch script/training.sh separate_advantage \
-  --weights checkpoint/old-run/checkpoint-100
+  --weights checkpoint/previous-run/checkpoint-100
 ```
 
-Executable model code always comes from
-`training/model/SDAR-1.7B-Chat`. Checkpoint Python snapshots are never executed,
-full optimizer/scheduler/RNG resume is disabled, and checkpoint directories
-contain only model weight tensors and their index. Run metadata and metrics are
-stored separately. See [script/TRAINING.md](./script/TRAINING.md) for the
-complete launcher and safety rules.
+Full optimizer/scheduler/RNG resume is intentionally unsupported.
 
-### Inference
+## Execution path
 
-```
-transformers>=4.52.4
-```
-#### 1. Using the built-in inference script
-
-```bash
-python generate.py \
-  --model_dir=JetLM/SDAR-1.7B-Chat \
-  --trust_remote_code
+```text
+script/training.sh
+  -> .venv-sdar/bin/python
+  -> script/train_launcher.py
+  -> selected route YAML and its base YAML
+  -> training/llama_factory_sdar
+  -> training/model/SDAR-1.7B-Chat/modeling_sdar.py
 ```
 
-#### 2. Using the prepared inference engine [JetEngine](https://github.com/Labman42/JetEngine) (For batch inference and production level speedup)
+There are not three copies of the training implementation. YAML selects the
+behavior, while every route executes the canonical model code under
+`training/model/SDAR-1.7B-Chat`.
 
-JetEngine, a lightweight inference engine for the SDAR series built on [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) support both dense and MoE models and Tensor Parallel distributed inference, delivers tons of acceleration compared to the naive implementation.
+## Outputs and reproducibility
 
-In our benchmark, we tested the 4B SDAR model with block size 4 (basic acceleration setting) and batch size 128:
-- On NVIDIA A800, JetEngine reached 1800+ tokens/second.
-- On NVIDIA H200, JetEngine achieved 3700+ tokens/second using FlashAttention-2 + Triton kernels.
+- Model snapshots are written under `checkpoint/` as tensor-only
+  `checkpoint-N` directories.
+- Only the newest two checkpoints are retained by the default recipes.
+- Checkpoints never supply executable `.py` files to a later run. `--weights`
+  selects tensors only; the repository always supplies the current model code.
+- The output root keeps metrics, plots, and lightweight scalar history instead
+  of another duplicate copy of the final model.
+- Every launched run records its resolved configuration, Git commit, tracked
+  source diff, manifest, and code hashes under `runs/train/`.
 
-This demonstrates that JetEngine can unlock production-level throughput for SDAR models, making it ideal for both research-scale batch inference and real-world deployment scenarios.
+This separation prevents an older checkpoint's copied source tree from
+silently changing the implementation used by a new experiment.
 
-```bash
-pip install flash-attn --no-build-isolation #Install fa2
-git clone https://github.com/JetAstra/SDAR.git
-cd SDAR
-git submodule update --init --recursive
-cd third_party/JetEngine
-pip install .
+## Verified setup
+
+The bootstrap has been exercised end-to-end in a newly created uv environment.
+It successfully installed the locked CUDA stack, prepared the model and data,
+validated all three routes, and passed 28 launcher/training/checkpoint tests.
+The shared route also completed an eight-GPU, one-optimizer-step Slurm smoke
+run, including a tensor-only checkpoint reload check.
+
+## Repository layout
+
+```text
+setup.py                              one-command bootstrap and validation
+environment/                          dependency lock and asset preparation
+script/training.sh                    Slurm entry point
+script/train_launcher.py              YAML resolution and safe launch logic
+script/config/                        route and base training recipes
+training/llama_factory_sdar/          modified LLaMA-Factory trainer
+training/model/SDAR-1.7B-Chat/        canonical SDAR model implementation
+training/local_data/                  prepared 7,500-example training set
+checkpoint/                           generated model snapshots
+runs/train/                           per-run reproducibility records
 ```
 
-The following example shows how to quickly load a model with JetEngine and run a prompt end-to-end.
+More launcher details and safety guarantees are documented in
+[`script/TRAINING.md`](script/TRAINING.md).
 
-```python
-import os
-from jetengine import LLM, SamplingParams
-from transformers import AutoTokenizer
+## Acknowledgements
 
-model_path = os.path.expanduser("/path/to/your/model")
-tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-# Initialize the LLM
-llm = LLM(
-    model_path,
-    enforce_eager=True,
-    tensor_parallel_size=1,
-    mask_token_id=151669,   # Optional: only needed for masked/diffusion models
-    block_length=4
-)
+This work builds on
+[Diffusion-Learning-via-Strategic-Denoising-and-Remasking](https://github.com/JetAstra/SDAR)
+and a repository-local modification of
+[LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory). The base 1.7B model
+assets are obtained from
+[`JetLM/SDAR-1.7B-Chat`](https://huggingface.co/JetLM/SDAR-1.7B-Chat), and the
+training examples are reconstructed from the pinned
+[`EleutherAI/hendrycks_math`](https://huggingface.co/datasets/EleutherAI/hendrycks_math)
+revision.
 
-# Set sampling/generation parameters
-sampling_params = SamplingParams(
-    temperature=1.0,
-    topk=0,
-    topp=1.0,
-    max_tokens=256,
-    remasking_strategy="low_confidence_dynamic",
-    block_length=4,
-    denoising_steps=4,
-    dynamic_threshold=0.9
-)
+## License
 
-# Prepare a simple chat-style prompt
-prompt = tokenizer.apply_chat_template(
-    [{"role": "user", "content": "Explain what reinforcement learning is in simple terms."}],
-    tokenize=False,
-    add_generation_prompt=True
-)
-
-# Generate text
-outputs = llm.generate_streaming([prompt], sampling_params)
-```
-
-#### 3. Using the prepared inference engine [LMDeploy](https://github.com/InternLM/lmdeploy) (For batch inference and production level speedup)
-
-```
-from lmdeploy import pipeline, PytorchEngineConfig, GenerationConfig, ChatTemplateConfig
-from lmdeploy.pytorch.tools.utils import Timer, visualize_pipe_out
-
-
-if __name__ == '__main__':
-    model_path = 'JetLM/SDAR-8B-Chat'
-
-    prompts = [
-        [dict(role="user", content="Given the function $f(x) = \\frac{4x^2 - 4x + 4}{x^2 + 2x + 4}$, where $x \\in \\mathbb{R}$, determine its minimum value.\nPlease reason step by step, and put your final answer within \\boxed{}.\n")],
-        [dict(role="user", content="If the domain of the function $\\log x^2$ is $x < a$ or $x > b$, for some $a$ and $b$, find $a + b$.\nPlease reason step by step, and put your final answer within \\boxed{}.\n")],
-        [dict(role="user", content="Find the sum of all integer bases $b>9$ for which $17_{b}$ is a divisor of $97_{b}$.\nRemember to put your final answer within \\boxed{}.\n")],
-        [dict(role="user", content="Find the number of ordered pairs $(x,y)$, where both $x$ and $y$ are integers between $-100$ and $100$, inclusive, such that $12x^{2}-xy-6y^{2}=0$.\nRemember to put your final answer within \\boxed{}.\n")],
-    ]
-
-    backend_config = PytorchEngineConfig(
-            tp=1,
-            dtype="float16",
-            max_prefill_token_num=4096,
-            cache_max_entry_count=0.8,
-            dllm_block_length=4,
-            dllm_denoising_steps=4,
-            dllm_unmasking_strategy="low_confidence_dynamic",
-            dllm_confidence_threshold=0.9,
-        )
-    pipe = pipeline(model_path, backend_config=backend_config)
-
-    gen_config = GenerationConfig(
-        top_p=0.95,
-        top_k=50,
-        temperature=1.0,
-        do_sample=False, # greedy decoding
-        max_new_tokens=4096,
-    )
-
-    outputs = pipe(prompts, gen_config=gen_config)
-    print(outputs.text)
-```
-## 📊 Preliminary Experiments
-### Part I: Scaling the Qwen3 Series with SDAR for General (Non-Reasoning) Tasks
-#### Training Setup
-
-We start from **Qwen3-1.7B-Base**, **Qwen3-4B-Base**, **Qwen3-8B-Base**, and **Qwen3-30B-A3B-Base**.  
-Each model is continued-pretrained on **50B tokens (~0.14%)** of relatively low-quality open-source data, followed by supervised fine-tuning (4B tokens).
-
-The default model maintains a block size of 4 throughout its entire training process. For **block size scaling**, we use a block size of 4 during the continued pretraining phase, and directly increase it to the target block size (e.g., 8, 16, 32, or 64) during the SFT phase.
-
-- **SDAR training**: SDAR-1.7B-Chat / SDAR-4B-Chat / SDAR-8B-Chat / SDAR-30B-A3B-Chat.
-- **AR training**: Qwen3-1.7B-AR-SFT / Qwen3-30B-AR-SFT.
-
-#### Evaluation Setup
-
-- **Decoding**  
-  - SDAR family: greedy decoding with `block_length = 4`, `denoising_steps = 4`.
-  - AR baselines: greedy decoding.
-- **Base model sources**  
-  - Qwen3-1.7B-Base / Qwen3-30B-Base are taken from the [Qwen3 Technical Report](https://arxiv.org/abs/2505.09388).
-
-#### Experiments of Performance
-
-*Table 1. Overall performance across general benchmarks.*
-![Benchmark results](assets/table1.png)
-
-> [!NOTE]
-> - **SDAR-1.7B-Chat** is on par with **Qwen3-1.7B-AR-SFT** across most benchmarks.  
-> - **SDAR-30B-A3B-Chat** performs comparably to **Qwen3-30B-AR-SFT**.
-
-#### Experiments of Efficiency
-
-We compare **SDAR-30B-A3B-Chat** and **Qwen3-30B-AR-SFT** under **static** and **dynamic** decoding:
-
-- **Static**: each decoding step emits a fixed number of tokens, independent of confidence.
-- **Dynamic**: within a block, once the confidence exceeds a threshold $\theta$, the decoder generate multiple tokens at once (up to the block size).
-
-![Accuracy–speed trade-off](assets/Performace_and_speed.svg)
-*Figure 1. Accuracy–speedup under static vs. dynamic inference; dynamic threshold sweeps relative to static.*
-
-> [!NOTE]
-> - **SDAR** delivers **>2× speedup** over static inference **with negligible accuracy loss**; its **static speed** is comparable to AR models.  
-> - The **speedup scales with model size**, making SDAR increasingly favorable for larger models.
-
-### Part II: Applying SDAR to Qwen3-30B-MoE for Reasoning Benchmarks
-#### Training Setup
-
-We start from **Qwen3-30B-A3B-Base** and derive two science-oriented bases via large-scale pretraining and annealing, followed by reasoning SFT:
-
-1) 500B tokens (continual pretraining) + 500B tokens (annealing) → **AR-30B-A3B-Sci-Base**  
-2) From the annealing corpus, sample **50B tokens** and continue training with **SDAR** → **SDAR-30B-A3B-Sci-Base**  
-3) Fine-tune both bases on reasoning datasets → **AR-30B-A3B-Sci** and **SDAR-30B-A3B-Sci**
-
-#### Evaluation Setup
-
-- **Decoding & inference.**  
-  - **AR**: sampling decoding with `temperature=0.6`, `top_p=0.95`, `top_k=20`.  
-  - **SDAR**: `block_length=4`, `denoising_steps=4`; we report both **(G)** *greedy* and **(S)** *sampling* (`temperature=1.0`, `top_p=1.0`, `top_k=0`) decoding strategies.
-- **Reporting protocol.**  
-  Averages over 8 runs for GPQA and 32 runs for AIME 202, AIME 2025, and LMB-hard.  
-  Abbreviations: LMB = *LiveMathBench*, LCB = *LiveCodeBench*, **(S)** = *sampling*, **(G)** = *greedy*.
-
-#### Experiments of Performance
-##### 1. Strict Experimental Comparison
-
-*Table 2. Strict comparison under identical backbones and datasets. Benchmarks on general reasoning, mathematics and code generation.*
-<div style="text-align: center;">
-  <img src="assets/table2.png" alt="AR vs. SDAR on reasoning benchmarks" style="width: 90%;">
-</div>
-
-*Table 3. Strict comparison under identical backbones and datasets. Benchmarks on  scientific domains.*
-<div style="text-align: center;">
-  <img src="assets/table2_1.png" alt="AR vs. SDAR on reasoning benchmarks" style="width: 80%;">
-</div>
-
-
-
-> [!NOTE]
-> **SDAR-30B-A3B-Sci** consistently outperforms **AR-30B-A3B-Sci**, with pronounced gains on science-focused tasks such as **GPQA** and **ChemBench**.
-
-##### 2. Comparison to External Open/Closed Models
-
-We position **SDAR-30B-A3B-Sci** against leading open- and closed-source LLMs. External scores are taken from [InternLM/Intern-S1](https://github.com/InternLM/Intern-S1).
-
-*Table 3. Positioning against external models (sources: InternLM/Intern-S1).*
-![SDAR vs. open/closed models](assets/table3.png)
-
-## 🗂️ Model Zoo
-
-| Model                 | Type               | Link                                                                 |
-|------------------------|--------------------|----------------------------------------------------------------------|
-| SDAR-1.7B-Chat         | Chat               | [huggingface.co/JetLM/SDAR-1.7B-Chat](https://huggingface.co/JetLM/SDAR-1.7B-Chat) |
-| SDAR-4B-Chat           | Chat               | [huggingface.co/JetLM/SDAR-4B-Chat](https://huggingface.co/JetLM/SDAR-4B-Chat)     |
-| SDAR-8B-Chat           | Chat               | [huggingface.co/JetLM/SDAR-8B-Chat](https://huggingface.co/JetLM/SDAR-8B-Chat)     |
-| SDAR-30B-A3B-Chat      | Chat               | [huggingface.co/JetLM/SDAR-30B-A3B-Chat](https://huggingface.co/JetLM/SDAR-30B-A3B-Chat) |
-| SDAR-30B-A3B-Sci       | Thinking (Science) | [huggingface.co/JetLM/SDAR-30B-A3B-Sci](https://huggingface.co/JetLM/SDAR-30B-A3B-Sci) |
-
-## 🚩 Roadmap
-
-- [x] Release SDAR Technical Report
-- [x] Release Inference Engine and Training Framework
-- [ ] More Features are working in progress
-
-## 🤝 Core Contributors
-
-- **Shuang Cheng**: Initial idea proposal, model evaluation, and inference.
-- **Yihan Bian**: Engineering optimization, inference & training acceleration, MOE training code implementation.
-- **Dawei Liu**: Implementation of model training code, training experiments.
-- **Biqing Qi**: Project Leader and overall coordination.
-
-> [!NOTE]
-> *Note: This project is a collaborative effort, with all contributors solving challenges together.*
-
-For the full list of contributors, please refer to the author list in the citation. We are also deeply grateful to everyone who engaged in discussions and provided valuable feedback throughout the development of this project.
-
-## 👏 Acknowledge
-
-We would like to express our gratitude to the following works （[MDLM](https://arxiv.org/pdf/2406.07524), [LLaDA](https://arxiv.org/abs/2502.09992), [DiffuLLaMA](https://arxiv.org/abs/2410.17891), [Block Diffusion](https://arxiv.org/abs/2503.09573)） for providing important theoretical foundations and inspiration for SDAR.
-
-## 📬 Contact
-
-For issues or inquiries:
-
-- **Shuang Cheng**, Shanghai AI Lab (chengshuang@pjlab.org.cn)
-- **Biqing Qi** (Corrsponding Author), Shanghai AI Lab (qibiqing@pjlab.org.cn)
-
-## 🔬 Citation
-
-```
-@article{cheng2025sdar,
-  title={Sdar: A synergistic diffusion-autoregression paradigm for scalable sequence generation},
-  author={Cheng, Shuang and Bian, Yihan and Liu, Dawei and Zhang, Linfeng and Yao, Qian and Tian, Zhongbo and Wang, Wenhai and Guo, Qipeng and Chen, Kai and Qi, Biqing and others},
-  journal={arXiv preprint arXiv:2510.06303},
-  year={2025}
-}
-```
-## 💬 Join our WeChat Group
-<div align="center">
-  <img src="./assets/wechat.jpg" alt="WeChat Group QR Code" width="200"/>
-</div>
+See [`LICENSE`](LICENSE).
