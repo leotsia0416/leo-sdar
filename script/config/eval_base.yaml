@@ -1,0 +1,9 @@
+# Hugging Face block-diffusion baseline without remasking.
+extends: eval_hf.yaml
+route: base
+
+use_remask: false
+decode_backend: bd3
+remask_policy: none
+record_remask_trace: false
+run_name: sdar_1p7b_hf_base

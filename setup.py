@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bootstrap the complete SDAR training environment from a fresh server."""
+"""Bootstrap the complete SDAR training/evaluation environment."""
 
 from __future__ import print_function
 
@@ -99,6 +99,8 @@ def validate_repository(env_python):
     run([env_python, REPO_ROOT / "environment" / "prepare_assets.py"])
     for route in ("shared_advantage", "separate_advantage", "legacy"):
         run([env_python, REPO_ROOT / "script" / "train_launcher.py", route, "--validate-only"])
+    for route in ("remask", "base"):
+        run([env_python, REPO_ROOT / "script" / "eval_launcher.py", route, "--validate-only"])
     run(
         [
             env_python,
@@ -106,8 +108,10 @@ def validate_repository(env_python):
             "pytest",
             "-q",
             REPO_ROOT / "script" / "tests" / "test_train_launcher.py",
+            REPO_ROOT / "script" / "tests" / "test_eval_launcher.py",
             REPO_ROOT / "training" / "tests" / "test_gap_vgr.py",
             REPO_ROOT / "training" / "tests" / "test_weights_only_checkpoint.py",
+            REPO_ROOT / "evaluation" / "tests" / "test_hf_evaluate.py",
         ]
     )
 
@@ -131,6 +135,8 @@ def main():
     print("  sbatch script/training.sh shared_advantage")
     print("  sbatch script/training.sh separate_advantage")
     print("  sbatch script/training.sh legacy")
+    print("  sbatch script/test_gap.sh base")
+    print("  sbatch script/test_gap.sh remask --weights checkpoint/RUN/checkpoint-N")
     return 0
 
 

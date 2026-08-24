@@ -1,0 +1,36 @@
+backend: hf
+dataset: gsm8k
+run_root: ${REPO_ROOT}/runs/eval
+run_name: sdar_1p7b_hf_eval
+
+model_weights_path: ${REPO_ROOT}/training/model/SDAR-1.7B-Chat
+
+num_gpus: 8
+batch_size: 1
+start_index: 0
+max_samples: null
+
+block_length: 4
+confidence_threshold: 0.95
+max_new_tokens: 1536
+temperature: 0.0
+top_k: 1
+top_p: 1.0
+torch_dtype: bfloat16
+prompt_bucket_size: 32
+
+remask_threshold: 0.50
+remask_start_ratio: 0.0
+remask_interval_blocks: 1
+remask_window_blocks: 5
+max_remask_candidates: 1
+remask_policy: gap_head
+remask_budget_ratio: 0.0
+max_remask_steps_per_example: 0
+remask_start_tokens: 64
+remask_prefix_guard_tokens: 64
+remask_tail_guard_blocks: 0
+
+record_remask_trace: true
+record_forward_counts: true
+record_decode_efficiency: true

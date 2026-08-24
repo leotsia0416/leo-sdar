@@ -10,6 +10,8 @@ accelerate==1.7.0
     #   llamafactory
     #   peft
     #   trl
+addict==2.4.0
+    # via mmengine-lite
 aiofiles==24.1.0
     # via gradio
 aiohappyeyeballs==2.7.1
@@ -146,6 +148,8 @@ idna==3.4
     #   httpx
     #   requests
     #   yarl
+importlib-metadata==8.7.0
+    # via -r environment/requirements.txt
 iniconfig==2.3.0
     # via pytest
 jinja2==3.1.6
@@ -178,6 +182,8 @@ matplotlib==3.11.1
     # via llamafactory
 mdurl==0.1.2
     # via markdown-it-py
+mmengine-lite==0.10.7
+    # via -r environment/requirements.txt
 modelscope==1.39.1
     # via llamafactory
 modelscope-hub==0.2.0
@@ -213,6 +219,7 @@ numpy==1.26.4
     #   librosa
     #   llamafactory
     #   matplotlib
+    #   mmengine-lite
     #   numba
     #   pandas
     #   peft
@@ -298,7 +305,9 @@ pillow==11.3.0
     #   matplotlib
     #   torchvision
 platformdirs==4.11.4
-    # via pooch
+    # via
+    #   pooch
+    #   yapf
 pluggy==1.6.0
     # via pytest
 pooch==1.9.0
@@ -358,6 +367,7 @@ pyyaml==6.0.2
     #   gradio
     #   huggingface-hub
     #   llamafactory
+    #   mmengine-lite
     #   omegaconf
     #   peft
     #   transformers
@@ -376,6 +386,7 @@ requests==2.34.2
     #   transformers
 rich==15.0.0
     # via
+    #   mmengine-lite
     #   typer
     #   tyro
 ruff==0.16.4
@@ -431,7 +442,9 @@ sympy==1.14.0
 tensorboardx==2.6.4
     # via -r environment/requirements.txt
 termcolor==3.3.0
-    # via fire
+    # via
+    #   fire
+    #   mmengine-lite
 threadpoolctl==3.6.0
     # via scikit-learn
 tiktoken==0.14.0
@@ -518,5 +531,9 @@ websockets==15.0.1
     # via gradio-client
 xxhash==4.0.1
     # via datasets
+yapf==0.43.0
+    # via mmengine-lite
 yarl==1.24.5
     # via aiohttp
+zipp==4.1.0
+    # via importlib-metadata

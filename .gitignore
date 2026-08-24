@@ -204,6 +204,7 @@ runs/
 logs/
 checkpoint/
 training/local_data/
+evaluation/local_data/
 training/smoke_ckpt/
 training/tune_ckpt/
 *.out

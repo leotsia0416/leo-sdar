@@ -105,7 +105,13 @@ def _checkpoint_has_gap_remask_head(model) -> bool:
     if cached is not None:
         return bool(cached)
 
-    model_path = Path(str(getattr(model.config, '_name_or_path', '') or '')).expanduser()
+    model_path = Path(
+        str(
+            getattr(model, '_sdar_weights_path', '')
+            or getattr(model.config, '_name_or_path', '')
+            or ''
+        )
+    ).expanduser()
     present = False
     try:
         index_path = model_path / 'model.safetensors.index.json'

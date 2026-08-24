@@ -16,11 +16,16 @@ MODEL_DIR = REPO_ROOT / "training" / "model" / "SDAR-1.7B-Chat"
 DATA_DIR = REPO_ROOT / "training" / "local_data"
 DATA_FILE = DATA_DIR / "competition_math_train_7500.jsonl"
 DATA_INFO = DATA_DIR / "dataset_info.json"
+EVAL_DATA_DIR = REPO_ROOT / "evaluation" / "local_data"
 
 MODEL_REPO = "JetLM/SDAR-1.7B-Chat"
 MODEL_REVISION = "14fcc4b796f05b9a11aa565b2353199af757d079"
 DATA_REPO = "EleutherAI/hendrycks_math"
 DATA_REVISION = "21a5633873b6a120296cce3e2df9d5550074f4a3"
+GSM8K_REPO = "openai/gsm8k"
+GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+MATH500_REPO = "HuggingFaceH4/MATH-500"
+MATH500_REVISION = "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be"
 MATH_CONFIGS = (
     "algebra",
     "counting_and_probability",
@@ -126,9 +131,60 @@ def prepare_training_data() -> None:
     print(f"Training data ready: {DATA_FILE} (7500 rows)")
 
 
+def _write_jsonl_dataset(path: Path, records, expected_count: int) -> None:
+    if path.is_file():
+        count = _line_count(path)
+        if count != expected_count:
+            raise RuntimeError(f"Expected {expected_count} rows in {path}, found {count}")
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".incomplete")
+    count = 0
+    with temporary.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(dict(record), ensure_ascii=False) + "\n")
+            count += 1
+    if count != expected_count:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(f"Expected {expected_count} downloaded rows for {path}, got {count}")
+    os.replace(temporary, path)
+
+
+def prepare_evaluation_data() -> None:
+    gsm8k_root = EVAL_DATA_DIR / "gsm8k"
+    for split, expected_count in (("train", 7473), ("test", 1319)):
+        path = gsm8k_root / f"{split}.jsonl"
+        if not path.is_file():
+            print(f"Building GSM8K {split} split from {GSM8K_REPO}")
+            records = load_dataset(
+                GSM8K_REPO,
+                "main",
+                split=split,
+                revision=GSM8K_REVISION,
+            )
+        else:
+            records = ()
+        _write_jsonl_dataset(path, records, expected_count)
+
+    math500_path = EVAL_DATA_DIR / "math500" / "test.jsonl"
+    if not math500_path.is_file():
+        print(f"Building MATH-500 test split from {MATH500_REPO}")
+        math500_records = load_dataset(
+            MATH500_REPO,
+            split="test",
+            revision=MATH500_REVISION,
+        )
+    else:
+        math500_records = ()
+    _write_jsonl_dataset(math500_path, math500_records, 500)
+    print(f"Evaluation data ready: {EVAL_DATA_DIR}")
+
+
 def main() -> int:
     prepare_model_assets()
     prepare_training_data()
+    prepare_evaluation_data()
     return 0
 
 

@@ -650,6 +650,7 @@ class BD3withChatTemplate(BaseModel):
 
     def __init__(self,
                  path: str,
+                 weights_path: Optional[str] = None,
                  model_kwargs: dict = dict(),
                  tokenizer_path: Optional[str] = None,
                  tokenizer_kwargs: dict = dict(),
@@ -667,12 +668,19 @@ class BD3withChatTemplate(BaseModel):
 
         self.logger = get_logger()
         self.path = path
+        self.weights_path = weights_path or path
         self.tokenizer_only = tokenizer_only
         self.template_parser = _get_meta_template(meta_template)
         self.max_seq_len = _get_possible_max_seq_len(max_seq_len, path)
         self._load_tokenizer(tokenizer_path or path, tokenizer_kwargs, pad_token_id)
         if not tokenizer_only:
-            self._load_model(path=path, kwargs=model_kwargs, peft_path=peft_path, peft_kwargs=peft_kwargs)
+            self._load_model(
+                path=path,
+                weights_path=self.weights_path,
+                kwargs=model_kwargs,
+                peft_path=peft_path,
+                peft_kwargs=peft_kwargs,
+            )
         self.generation_kwargs = generation_kwargs
         self.fastchat_template = fastchat_template
         self.stop_words = list(set(stop_words + self._get_potential_stop_words(path)))
@@ -714,7 +722,14 @@ class BD3withChatTemplate(BaseModel):
             return
         raise ValueError('pad_token_id is not set for this tokenizer. Please set `pad_token_id={PAD_TOKEN_ID}` in model_cfg.')
 
-    def _load_model(self, path: str, kwargs: dict, peft_path: Optional[str] = None, peft_kwargs: dict = dict()):
+    def _load_model(
+        self,
+        path: str,
+        weights_path: str,
+        kwargs: dict,
+        peft_path: Optional[str] = None,
+        peft_kwargs: dict = dict(),
+    ):
         from transformers import AutoConfig, AutoModel, AutoModelForCausalLM
 
         DEFAULT_MODEL_KWARGS = dict(device_map='cuda', trust_remote_code=True)
@@ -735,6 +750,12 @@ class BD3withChatTemplate(BaseModel):
             from_config_kwargs = {}
             if 'torch_dtype' in model_kwargs:
                 from_config_kwargs['torch_dtype'] = model_kwargs['torch_dtype']
+            # Transformers imports its flex-attention integration while the
+            # remote SDAR class is constructed.  Importing torch._dynamo for
+            # the first time inside a meta-device context makes PyTorch 2.8
+            # create Dynamo's probe tensors on meta and triggers a circular
+            # initialization.  Load it once on the normal device first.
+            import torch._dynamo  # noqa: F401
             with torch.device('meta'):
                 model = auto_cls.from_config(
                     config,
@@ -748,36 +769,40 @@ class BD3withChatTemplate(BaseModel):
             )
             if 'torch_dtype' in model_kwargs:
                 dispatch_kwargs['dtype'] = model_kwargs['torch_dtype']
-            return load_checkpoint_and_dispatch(model, path, **dispatch_kwargs)
+            return load_checkpoint_and_dispatch(model, weights_path, **dispatch_kwargs)
 
-        try:
-            self.model = AutoModelForCausalLM.from_pretrained(path, **model_kwargs)
-            # self.model = self.model.to(torch.float16)
-        except RuntimeError as exc:
-            if _is_allocation_failure(exc):
-                self.logger.warning(
-                    'Falling back to accelerate meta-init loading after allocation failure: '
-                    f'{exc}'
-                )
-                self.model = load_via_dispatch(AutoModelForCausalLM)
-            else:
-                raise
-        except MemoryError as exc:
-            self.logger.warning(
-                'Falling back to accelerate meta-init loading after MemoryError: '
-                f'{exc}'
-            )
-            self.model = load_via_dispatch(AutoModelForCausalLM)
-        except ValueError:
+        if os.path.abspath(weights_path) != os.path.abspath(path):
+            # Build the architecture and all non-persistent buffers from the
+            # canonical repository model first, then replace only its tensor
+            # state from the selected checkpoint.  Constructing this custom
+            # model entirely on `meta` leaves rotary-cache buffers without a
+            # checkpoint entry, so dispatching that model cannot materialize
+            # every buffer.
             try:
+                self.model = AutoModelForCausalLM.from_pretrained(path, **model_kwargs)
+            except ValueError:
                 self.model = AutoModel.from_pretrained(path, **model_kwargs)
+            from accelerate import load_checkpoint_in_model
+            checkpoint_kwargs = dict(
+                device_map=_normalize_dispatch_device_map(model_kwargs.get('device_map', 'cuda')),
+            )
+            if 'torch_dtype' in model_kwargs:
+                checkpoint_kwargs['dtype'] = model_kwargs['torch_dtype']
+            load_checkpoint_in_model(
+                self.model,
+                weights_path,
+                **checkpoint_kwargs,
+            )
+        else:
+            try:
+                self.model = AutoModelForCausalLM.from_pretrained(path, **model_kwargs)
             except RuntimeError as exc:
                 if _is_allocation_failure(exc):
                     self.logger.warning(
                         'Falling back to accelerate meta-init loading after allocation failure: '
                         f'{exc}'
                     )
-                    self.model = load_via_dispatch(AutoModel)
+                    self.model = load_via_dispatch(AutoModelForCausalLM)
                 else:
                     raise
             except MemoryError as exc:
@@ -785,7 +810,25 @@ class BD3withChatTemplate(BaseModel):
                     'Falling back to accelerate meta-init loading after MemoryError: '
                     f'{exc}'
                 )
-                self.model = load_via_dispatch(AutoModel)
+                self.model = load_via_dispatch(AutoModelForCausalLM)
+            except ValueError:
+                try:
+                    self.model = AutoModel.from_pretrained(path, **model_kwargs)
+                except RuntimeError as exc:
+                    if _is_allocation_failure(exc):
+                        self.logger.warning(
+                            'Falling back to accelerate meta-init loading after allocation failure: '
+                            f'{exc}'
+                        )
+                        self.model = load_via_dispatch(AutoModel)
+                    else:
+                        raise
+                except MemoryError as exc:
+                    self.logger.warning(
+                        'Falling back to accelerate meta-init loading after MemoryError: '
+                        f'{exc}'
+                    )
+                    self.model = load_via_dispatch(AutoModel)
 
         if peft_path is not None:
             from peft import PeftModel
@@ -794,9 +837,10 @@ class BD3withChatTemplate(BaseModel):
 
         print(f"model configs:\n{self.model.config}")
         print(f"model 参数类型: {next(self.model.parameters()).dtype}")
+        self.model._sdar_weights_path = str(weights_path)
         self.model.eval()
         _patch_block_diffusion_3d_mask(self.model)
-        _install_forward_counter(self.model, self.logger, model_path=path)
+        _install_forward_counter(self.model, self.logger, model_path=weights_path)
         self.model.generation_config.do_sample = False
 
     def get_ppl_tokenwise(self, inputs: List[str], label: List[List[int]], mask_length: Optional[List[int]] = None) -> List[float]:

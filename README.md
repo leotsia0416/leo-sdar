@@ -46,8 +46,8 @@ No preinstalled Conda or uv environment is required. `setup.py`:
 2. creates `.venv-sdar` with Python 3.11.15;
 3. installs the complete locked dependency set;
 4. downloads the pinned `JetLM/SDAR-1.7B-Chat` tensor/tokenizer assets;
-5. builds the pinned 7,500-example MATH training dataset;
-6. validates all three routes and runs the core tests.
+5. builds the pinned MATH training data and GSM8K/MATH-500 evaluation data;
+6. validates all training and evaluation routes and runs the core tests.
 
 Setup may be run on a login node without a visible GPU; GPUs are required only
 when the training job starts.
@@ -147,6 +147,33 @@ sbatch script/training.sh separate_advantage \
 
 Full optimizer/scheduler/RNG resume is intentionally unsupported.
 
+## 4. Evaluate with Hugging Face
+
+Evaluation has two explicit routes, and both use the same Hugging Face model
+implementation:
+
+| Route | Behavior | Configuration |
+| --- | --- | --- |
+| `remask` | GAP decoding with remasking enabled | [`script/config/eval_remask.yaml`](script/config/eval_remask.yaml) |
+| `base` | Block-diffusion decoding without remasking | [`script/config/eval_base.yaml`](script/config/eval_base.yaml) |
+
+```bash
+sbatch script/test_gap.sh remask \
+  --weights checkpoint/my-run/checkpoint-100
+
+sbatch script/test_gap.sh base \
+  --weights checkpoint/my-run/checkpoint-100
+```
+
+Common evaluation parameters are in
+[`script/config/eval_hf.yaml`](script/config/eval_hf.yaml). One-off settings use
+the same `--set key=value` form as training, for example
+`--set dataset=math500 --set max_new_tokens=1024`.
+
+LMDeploy is not used by the supported evaluation launcher. See
+[`evaluation/README.md`](evaluation/README.md) for route validation, outputs,
+and configuration details.
+
 ## Execution path
 
 ```text
@@ -181,7 +208,7 @@ silently changing the implementation used by a new experiment.
 
 The bootstrap has been exercised end-to-end in a newly created uv environment.
 It successfully installed the locked CUDA stack, prepared the model and data,
-validated all three routes, and passed 28 launcher/training/checkpoint tests.
+validated the routes, and passed the core launcher/training/evaluation tests.
 The shared route also completed an eight-GPU, one-optimizer-step Slurm smoke
 run, including a tensor-only checkpoint reload check.
 
@@ -192,12 +219,16 @@ setup.py                              one-command bootstrap and validation
 environment/                          dependency lock and asset preparation
 script/training.sh                    Slurm entry point
 script/train_launcher.py              YAML resolution and safe launch logic
-script/config/                        route and base training recipes
+script/test_gap.sh                    Hugging Face evaluation Slurm entry point
+script/eval_launcher.py               evaluation YAML resolution and launch logic
+script/config/                        training and evaluation recipes
+evaluation/hf_evaluate.py             distributed GSM8K/MATH-500 evaluator
 training/llama_factory_sdar/          modified LLaMA-Factory trainer
 training/model/SDAR-1.7B-Chat/        canonical SDAR model implementation
 training/local_data/                  prepared 7,500-example training set
 checkpoint/                           generated model snapshots
 runs/train/                           per-run reproducibility records
+runs/eval/                            evaluation records and predictions
 ```
 
 More launcher details and safety guarantees are documented in

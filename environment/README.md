@@ -19,10 +19,10 @@ No preinstalled Conda or uv is required. `setup.py` uses the server's system
 Python and pip to install a project-local, pinned uv bootstrap; uv then installs
 Python 3.11.15 and the complete locked training environment. The script also
 downloads missing official SDAR weights/tokenizer assets, reconstructs the
-7,500-row MATH training dataset, and validates all three training routes before
-running the core launcher/advantage/VGR tests. Model and dataset revisions are pinned in
-`prepare_assets.py`; repository model `.py` files are never downloaded or
-overwritten.
+7,500-row MATH training dataset, prepares GSM8K and MATH-500 evaluation data,
+and validates the training and Hugging Face evaluation routes before running
+the core tests. Model and dataset revisions are pinned in `prepare_assets.py`;
+repository model `.py` files are never downloaded or overwritten.
 
 It creates `.venv-sdar` without modifying the older `.venv`. Activate it with:
 
@@ -37,7 +37,7 @@ The files have separate purposes:
 - `setup.sh` creates/synchronizes the environment from the lock.
 - the repository-root `setup.py` bootstraps uv, installs everything, and runs validation.
 - `verify.py` checks Python, PyTorch, CUDA, Transformers and FlashAttention.
-- `prepare_assets.py` supplies model tensors/tokenizer files and training data omitted from Git.
+- `prepare_assets.py` supplies model tensors/tokenizer files and prepared training/evaluation data omitted from Git.
 
 The lock targets Linux x86-64 and Python 3.11 because FlashAttention contains a
 platform-specific CUDA extension. `nvidia-smi` may report CUDA 13.0: that is the

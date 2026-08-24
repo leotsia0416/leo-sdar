@@ -1,0 +1,7 @@
+# Hugging Face evaluation with learned/confidence remasking enabled.
+extends: eval_hf.yaml
+route: remask
+
+use_remask: true
+decode_backend: gap
+run_name: sdar_1p7b_hf_remask
