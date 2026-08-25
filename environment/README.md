@@ -19,7 +19,8 @@ No preinstalled Conda or uv is required. `setup.py` uses the server's system
 Python and pip to install a project-local, pinned uv bootstrap; uv then installs
 Python 3.11.15 and the complete locked training environment. The script also
 downloads missing official SDAR weights/tokenizer assets, reconstructs the
-7,500-row MATH training dataset, prepares GSM8K and MATH-500 evaluation data,
+tensor-only final DRPO checkpoint, reconstructs the 7,500-row MATH training
+dataset, prepares GSM8K and MATH-500 evaluation data,
 and validates the training and Hugging Face evaluation routes before running
 the core tests. Model and dataset revisions are pinned in `prepare_assets.py`;
 repository model `.py` files are never downloaded or overwritten.

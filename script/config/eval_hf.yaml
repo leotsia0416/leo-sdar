@@ -9,6 +9,7 @@ num_gpus: 8
 batch_size: 1
 start_index: 0
 max_samples: null
+shard_strategy: strided
 
 block_length: 4
 confidence_threshold: 0.95
@@ -18,6 +19,7 @@ top_k: 1
 top_p: 1.0
 torch_dtype: bfloat16
 prompt_bucket_size: 32
+remasking_strategy: low_confidence_dynamic
 
 remask_threshold: 0.50
 remask_start_ratio: 0.0
@@ -25,6 +27,7 @@ remask_interval_blocks: 1
 remask_window_blocks: 5
 max_remask_candidates: 1
 remask_policy: gap_head
+remask_head_mode: current
 remask_budget_ratio: 0.0
 max_remask_steps_per_example: 0
 remask_start_tokens: 64

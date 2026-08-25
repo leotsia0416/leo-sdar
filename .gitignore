@@ -218,6 +218,8 @@ script/config/*.local.yaml
 /script/debug_*.py
 /script/gap_regen_score_worker.py
 /configs/
+/evaluation/opencompass/
+/evaluation/environment.yml
 /data/remask/
 /generate_policy.py
 /remask_policy/

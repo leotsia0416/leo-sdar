@@ -29,8 +29,8 @@ Requirements:
 - internet access to PyPI and Hugging Face
 - an NVIDIA driver compatible with the CUDA 12.8 PyTorch runtime
 - a Slurm cluster for the checked-in multi-node launch script
-- enough storage for the environment, the 3.8 GB base model, training data,
-  and generated checkpoints
+- enough storage for the environment, the base model, the approximately 8 GB
+  DRPO reproduction checkpoint, training data, and generated checkpoints
 
 Clone the repository and run the one-command setup from its root:
 
@@ -45,7 +45,8 @@ No preinstalled Conda or uv environment is required. `setup.py`:
 1. installs a project-local, pinned uv bootstrap;
 2. creates `.venv-sdar` with Python 3.11.15;
 3. installs the complete locked dependency set;
-4. downloads the pinned `JetLM/SDAR-1.7B-Chat` tensor/tokenizer assets;
+4. downloads the pinned `JetLM/SDAR-1.7B-Chat` assets and tensor-only DRPO
+   checkpoint 450;
 5. builds the pinned MATH training data and GSM8K/MATH-500 evaluation data;
 6. validates all training and evaluation routes and runs the core tests.
 
@@ -149,13 +150,14 @@ Full optimizer/scheduler/RNG resume is intentionally unsupported.
 
 ## 4. Evaluate with Hugging Face
 
-Evaluation has two explicit routes, and both use the same Hugging Face model
+Evaluation has three explicit routes, and all use the same Hugging Face model
 implementation:
 
 | Route | Behavior | Configuration |
 | --- | --- | --- |
 | `remask` | GAP decoding with remasking enabled | [`script/config/eval_remask.yaml`](script/config/eval_remask.yaml) |
 | `base` | Block-diffusion decoding without remasking | [`script/config/eval_base.yaml`](script/config/eval_base.yaml) |
+| `math500` | Exact checkpoint-450 recipe used for the reported 322/500 (64.4%) | [`script/config/eval_math500.yaml`](script/config/eval_math500.yaml) |
 
 ```bash
 sbatch script/test_gap.sh remask \
@@ -163,9 +165,12 @@ sbatch script/test_gap.sh remask \
 
 sbatch script/test_gap.sh base \
   --weights checkpoint/my-run/checkpoint-100
+
+sbatch script/test_gap.sh math500
 ```
 
-Common evaluation parameters are in
+The `math500` route pins the original prompt, generation parameters, and MATH
+answer-extraction behavior. Common evaluation parameters are in
 [`script/config/eval_hf.yaml`](script/config/eval_hf.yaml). One-off settings use
 the same `--set key=value` form as training, for example
 `--set dataset=math500 --set max_new_tokens=1024`.
@@ -223,6 +228,8 @@ script/test_gap.sh                    Hugging Face evaluation Slurm entry point
 script/eval_launcher.py               evaluation YAML resolution and launch logic
 script/config/                        training and evaluation recipes
 evaluation/hf_evaluate.py             distributed GSM8K/MATH-500 evaluator
+evaluation/scoring.py                 pinned dataset answer verification
+evaluation/sdar/                      project-owned BD3/GAP decoders
 training/llama_factory_sdar/          modified LLaMA-Factory trainer
 training/model/SDAR-1.7B-Chat/        canonical SDAR model implementation
 training/local_data/                  prepared 7,500-example training set

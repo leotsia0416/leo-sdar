@@ -1,0 +1,40 @@
+# Reproduction recipe for the reported DRPO MATH-500 result: 322/500 (64.4%).
+extends: eval_remask.yaml
+route: math500
+
+dataset: math500
+model_weights_path: ${REPO_ROOT}/checkpoint/grpo_from_remask_head_ref_only_90861/checkpoint-450
+run_name: drpo_math500_ckpt450
+
+num_gpus: 8
+batch_size: 16
+start_index: 0
+max_samples: 500
+shard_strategy: contiguous
+
+block_length: 4
+max_new_tokens: 1536
+temperature: 0.0
+top_k: 1
+top_p: 1.0
+confidence_threshold: 0.95
+remasking_strategy: sequential
+
+remask_policy: gap_head
+remask_head_mode: legacy_64p4
+remask_threshold: 0.50
+remask_interval_blocks: 2
+remask_window_blocks: 3
+max_remask_candidates: 1
+remask_start_ratio: 0.0
+remask_start_tokens: 192
+remask_prefix_guard_tokens: 192
+remask_tail_guard_blocks: 1
+remask_budget_ratio: 0.0
+max_remask_steps_per_example: 0
+
+# The historical run recorded counters, but traces do not affect generation
+# and add substantial output for 500 examples.
+record_remask_trace: false
+record_forward_counts: false
+record_decode_efficiency: false

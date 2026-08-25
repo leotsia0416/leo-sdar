@@ -99,7 +99,7 @@ def validate_repository(env_python):
     run([env_python, REPO_ROOT / "environment" / "prepare_assets.py"])
     for route in ("shared_advantage", "separate_advantage", "legacy"):
         run([env_python, REPO_ROOT / "script" / "train_launcher.py", route, "--validate-only"])
-    for route in ("remask", "base"):
+    for route in ("remask", "base", "math500"):
         run([env_python, REPO_ROOT / "script" / "eval_launcher.py", route, "--validate-only"])
     run(
         [
@@ -137,6 +137,7 @@ def main():
     print("  sbatch script/training.sh legacy")
     print("  sbatch script/test_gap.sh base")
     print("  sbatch script/test_gap.sh remask --weights checkpoint/RUN/checkpoint-N")
+    print("  sbatch script/test_gap.sh math500")
     return 0
 
 

@@ -31,3 +31,11 @@ def test_boxed_integer_is_scored_correctly():
 def test_wrong_boxed_integer_is_rejected():
     correct, _, _ = _score_prediction("The answer is \\boxed{41}.", "42")
     assert not correct
+
+
+def test_math500_incomplete_box_does_not_fall_back_to_reasoning_number():
+    # Historical example 12: the old MATH verifier marked this incomplete
+    # generation wrong.  Accepting the earlier 284 changes 322/500 to 323/500.
+    prediction = "The reasoning mentions 284, but generation ends at \\boxed{28"
+    correct, _, _ = _score_prediction(prediction, "284", "math500")
+    assert not correct

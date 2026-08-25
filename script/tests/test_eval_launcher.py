@@ -49,6 +49,22 @@ class EvalLauncherTest(unittest.TestCase):
         self.assertEqual(config["decode_backend"], "bd3")
         self.assertFalse(config["use_remask"])
 
+    def test_math500_route_pins_reported_64p4_recipe(self):
+        config, route, _ = self._load(self._args("math500"))
+        self.assertEqual(route, "math500")
+        self.assertEqual(config["dataset"], "math500")
+        self.assertEqual(config["batch_size"], 16)
+        self.assertEqual(config["max_new_tokens"], 1536)
+        self.assertEqual(config["remasking_strategy"], "sequential")
+        self.assertEqual(config["remask_head_mode"], "legacy_64p4")
+        self.assertEqual(config["shard_strategy"], "contiguous")
+        self.assertEqual(config["remask_threshold"], 0.5)
+        self.assertEqual(config["remask_interval_blocks"], 2)
+        self.assertEqual(config["remask_window_blocks"], 3)
+        self.assertEqual(config["remask_start_tokens"], 192)
+        self.assertEqual(config["remask_prefix_guard_tokens"], 192)
+        self.assertEqual(config["remask_tail_guard_blocks"], 1)
+
     def test_tensor_only_checkpoint_never_supplies_code(self):
         with tempfile.TemporaryDirectory() as temporary:
             checkpoint = Path(temporary) / "checkpoint-25"

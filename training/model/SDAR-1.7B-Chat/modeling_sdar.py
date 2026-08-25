@@ -58,7 +58,13 @@ from transformers.utils import auto_docstring, can_return_tuple, is_torch_flex_a
 # Pre-register submodules to handle hyphenated directory names
 import importlib.util as _ilu, os as _os, sys as _sys
 _dir = _os.path.dirname(_os.path.abspath(__file__))
-for _n in ["configuration_sdar", "fused_linear_diffusion_cross_entropy", "gap_sdar_training", "gap_vgr"]:
+for _n in [
+    "configuration_sdar",
+    "fused_linear_diffusion_cross_entropy",
+    "gap_math_scoring",
+    "gap_sdar_training",
+    "gap_vgr",
+]:
     _fqn = f"{__name__.rsplit(chr(46), 1)[0]}.{_n}" if chr(46) in (__name__ or "") else _n
     if _fqn not in _sys.modules:
         _sp = _ilu.spec_from_file_location(_fqn, _os.path.join(_dir, f"{_n}.py"))
@@ -1696,8 +1702,8 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         if pred_norm == gold_norm:
             return True
 
-        # OpenCompass' postprocessor can reduce symbolic boxed answers such as
-        # \pi/12 to the trailing number 12. Do not let that fallback mark a
+        # The legacy rollout postprocessor can reduce symbolic boxed answers
+        # such as \pi/12 to the trailing number 12. Do not let that fallback mark a
         # symbolic answer correct unless both sides retain the same symbols.
         pred_symbolic = SDARForCausalLM._gap_latex_answer_has_symbolic_token(pred_boxed)
         gold_symbolic = SDARForCausalLM._gap_latex_answer_has_symbolic_token(gold_boxed)
@@ -1708,36 +1714,22 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
             return "\\pi" in pred_norm and "\\pi" in gold_norm
         return True
 
-    def _get_gap_opencompass_math_tools(self):
-        cached = getattr(self, "_gap_opencompass_math_tools", None)
+    def _get_gap_math_tools(self):
+        cached = getattr(self, "_gap_math_tools", None)
         if cached is not None:
             return cached
-        repo_root = _os.getenv("SDAR_REPO_ROOT")
-        if not repo_root:
-            canonical_root = _os.path.abspath(_os.path.join(_dir, "..", "..", ".."))
-            repo_root = next(
-                (
-                    candidate
-                    for candidate in (canonical_root, _os.getcwd())
-                    if _os.path.isdir(_os.path.join(candidate, "evaluation", "opencompass"))
-                ),
-                _os.getcwd(),
-            )
-        oc_root = _os.getenv("SDAR_OPENCOMPASS_ROOT", _os.path.join(repo_root, "evaluation", "opencompass"))
-        if oc_root and oc_root not in sys.path:
-            sys.path.insert(0, oc_root)
         try:
-            from opencompass.datasets.math import MATHEvaluator, math_postprocess_sdar
+            from .gap_math_scoring import LegacyMATHEvaluator, math_postprocess_sdar
 
-            evaluator = MATHEvaluator(version="v2")
+            evaluator = LegacyMATHEvaluator(version="v2")
             cached = (math_postprocess_sdar, evaluator)
         except Exception:
             cached = None
-        self._gap_opencompass_math_tools = cached
+        self._gap_math_tools = cached
         return cached
 
-    def _score_gap_answer_with_opencompass(self, pred_text: str, gold_text: str) -> bool:
-        tools = self._get_gap_opencompass_math_tools()
+    def _score_gap_answer(self, pred_text: str, gold_text: str) -> bool:
+        tools = self._get_gap_math_tools()
         pred_text = self._strip_gap_eval_stop_text(pred_text)
         gold_text = self._strip_gap_eval_stop_text(gold_text)
         if not self._gap_strict_boxed_answer_compatible(pred_text, gold_text):
@@ -2996,7 +2988,7 @@ class SDARForCausalLM(SDARPreTrainedModel, GenerationMixin):
         for row_idx in range(terminal_input_ids.shape[0]):
             gold_text = self._decode_gap_response_tokens(clean_input_ids[row_idx][target_scope_mask[row_idx]])
             pred_text = self._decode_gap_response_tokens(terminal_input_ids[row_idx][pred_scope_mask[row_idx]])
-            rewards[row_idx] = 1.0 if self._score_gap_answer_with_opencompass(pred_text, gold_text) else 0.0
+            rewards[row_idx] = 1.0 if self._score_gap_answer(pred_text, gold_text) else 0.0
         return rewards
 
     def _compute_gap_sequence_logprob_means(

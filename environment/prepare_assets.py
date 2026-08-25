@@ -13,6 +13,9 @@ from huggingface_hub import snapshot_download
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODEL_DIR = REPO_ROOT / "training" / "model" / "SDAR-1.7B-Chat"
+DRPO_CHECKPOINT_DIR = (
+    REPO_ROOT / "checkpoint" / "grpo_from_remask_head_ref_only_90861" / "checkpoint-450"
+)
 DATA_DIR = REPO_ROOT / "training" / "local_data"
 DATA_FILE = DATA_DIR / "competition_math_train_7500.jsonl"
 DATA_INFO = DATA_DIR / "dataset_info.json"
@@ -20,6 +23,8 @@ EVAL_DATA_DIR = REPO_ROOT / "evaluation" / "local_data"
 
 MODEL_REPO = "JetLM/SDAR-1.7B-Chat"
 MODEL_REVISION = "14fcc4b796f05b9a11aa565b2353199af757d079"
+DRPO_REPO = "Leotsia/DRPO"
+DRPO_REVISION = "812a57be80b6f9ab7416931d260618e437cbbe6a"
 DATA_REPO = "EleutherAI/hendrycks_math"
 DATA_REVISION = "21a5633873b6a120296cce3e2df9d5550074f4a3"
 GSM8K_REPO = "openai/gsm8k"
@@ -40,6 +45,11 @@ MODEL_ASSETS = (
     "tokenizer.json",
     "vocab.json",
     "merges.txt",
+)
+DRPO_ASSETS = (
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+    "model.safetensors.index.json",
 )
 
 
@@ -74,6 +84,24 @@ def prepare_model_assets() -> None:
     if still_missing:
         raise RuntimeError(f"Model assets are still missing: {', '.join(still_missing)}")
     print(f"Model assets ready: {MODEL_DIR}")
+
+
+def prepare_drpo_checkpoint() -> None:
+    """Download only final DRPO tensors; executable code stays in the repo."""
+    missing = [name for name in DRPO_ASSETS if not (DRPO_CHECKPOINT_DIR / name).is_file()]
+    if missing:
+        print(f"Downloading tensor-only DRPO checkpoint from {DRPO_REPO}: {', '.join(missing)}")
+        DRPO_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+        snapshot_download(
+            repo_id=DRPO_REPO,
+            revision=DRPO_REVISION,
+            local_dir=DRPO_CHECKPOINT_DIR,
+            allow_patterns=list(DRPO_ASSETS),
+        )
+    still_missing = [name for name in DRPO_ASSETS if not (DRPO_CHECKPOINT_DIR / name).is_file()]
+    if still_missing:
+        raise RuntimeError(f"DRPO checkpoint tensors are still missing: {', '.join(still_missing)}")
+    print(f"DRPO checkpoint ready: {DRPO_CHECKPOINT_DIR}")
 
 
 def _write_dataset_info() -> None:
@@ -183,6 +211,7 @@ def prepare_evaluation_data() -> None:
 
 def main() -> int:
     prepare_model_assets()
+    prepare_drpo_checkpoint()
     prepare_training_data()
     prepare_evaluation_data()
     return 0

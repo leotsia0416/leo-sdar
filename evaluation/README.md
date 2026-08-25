@@ -7,8 +7,9 @@ does not switch to LMDeploy when remasking is disabled.
 | --- | --- | --- | --- |
 | `remask` | GAP | enabled | `script/config/eval_remask.yaml` |
 | `base` | block diffusion (BD3) | disabled | `script/config/eval_base.yaml` |
+| `math500` | GAP | enabled | `script/config/eval_math500.yaml` |
 
-Both routes execute the same canonical model implementation from
+All routes execute the same canonical model implementation from
 `training/model/SDAR-1.7B-Chat`. A checkpoint passed with `--weights` supplies
 tensor values only; Python files and tokenizer files are never loaded from the
 checkpoint directory.
@@ -23,8 +24,8 @@ python3 setup.py
 
 This creates `.venv-sdar`, installs the locked training and evaluation
 dependencies, downloads the pinned SDAR-1.7B assets, and prepares pinned local
-copies of GSM8K and MATH-500. No Conda environment or separate evaluation
-environment is needed.
+copies of the DRPO checkpoint, GSM8K, and MATH-500. No Conda environment or
+separate evaluation environment is needed.
 
 ## Run
 
@@ -34,6 +35,7 @@ Submit from the repository root:
 sbatch script/test_gap.sh base
 sbatch script/test_gap.sh remask \
   --weights checkpoint/my-run/checkpoint-100
+sbatch script/test_gap.sh math500
 ```
 
 Evaluate the same tensor-only training checkpoint without remasking:
@@ -55,7 +57,7 @@ user-specific paths in the launch chain.
 
 ## Configuration
 
-Common settings live in `script/config/eval_hf.yaml`; the two route YAML files
+Common settings live in `script/config/eval_hf.yaml`; route YAML files
 contain only their behavioral differences. Edit YAML for a repeatable recipe,
 or use `--set` for a one-off run:
 
@@ -76,6 +78,7 @@ Validate configuration and paths without allocating GPUs:
 ```bash
 .venv-sdar/bin/python script/eval_launcher.py remask --validate-only
 .venv-sdar/bin/python script/eval_launcher.py base --validate-only
+.venv-sdar/bin/python script/eval_launcher.py math500 --validate-only
 ```
 
 ## Execution and outputs
@@ -86,6 +89,7 @@ script/test_gap.sh
   -> selected evaluation YAML
   -> torchrun
   -> evaluation/hf_evaluate.py
+  -> evaluation/sdar/{decoding_bd3,decoding_gap}.py
   -> canonical SDAR model code + selected checkpoint tensors
 ```
 
@@ -94,6 +98,16 @@ manifest, source hashes, per-rank predictions, merged `predictions.jsonl`, and
 `results.json`. Optional remask/forward/decode traces are stored under the
 run's `traces/` directory.
 
-The vendored OpenCompass tree remains only because the SDAR Hugging Face model
-wrapper is implemented there. OpenCompass's LMDeploy and general model-zoo
-entrypoints are not part of the supported DRPO evaluation workflow.
+The project-owned decoders in `evaluation/sdar/` preserve the former adapter's
+BD3/GAP algorithms without depending on OpenCompass, its model registry, or
+its general benchmark framework. MATH-500 scoring in `evaluation/scoring.py`
+pins the extraction rule used for the reported 322/500 result. The `math500`
+recipe also selects the historical FP32 remask-head decision path without
+changing the current training implementation.
+
+The archived 500 predictions from the reported run re-score as 322/500 with
+the local scorer, with all 500 per-example decisions matching the former
+OpenCompass result. Generation itself uses BF16 GPU kernels and FlashAttention;
+its decoded text is not guaranteed to be bit-identical across jobs, nodes, or
+driver stacks even when `temperature: 0.0`. Keep the archived result as the
+reference artifact and record the hardware/software manifest for new runs.

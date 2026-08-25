@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
-import re
 import sys
 from typing import Any
 
@@ -16,11 +16,11 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OPENCOMPASS_ROOT = REPO_ROOT / "evaluation" / "opencompass"
-if str(OPENCOMPASS_ROOT) not in sys.path:
-    sys.path.insert(0, str(OPENCOMPASS_ROOT))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from opencompass.models import SDARGapwithChatTemplate  # noqa: E402
+from evaluation.sdar import SDARGapwithChatTemplate  # noqa: E402
+from evaluation.scoring import score_prediction  # noqa: E402
 
 
 PROMPT_SUFFIX = (
@@ -54,54 +54,13 @@ def _problem_and_answer(dataset: str, record: dict[str, Any]) -> tuple[str, str]
     raise ValueError(f"Unsupported evaluation dataset: {dataset}")
 
 
-def _fallback_normalize(value: str) -> str:
-    value = value.strip().replace(",", "")
-    value = re.sub(r"\s+", "", value)
-    return value.rstrip(".")
-
-
-def _score_prediction(prediction: str, answer: str) -> tuple[bool, str, str]:
-    """Use the repository's pinned math verifier for GSM8K and MATH-500."""
-    try:
-        from latex2sympy2_extended import NormalizationConfig
-        from math_verify import ExprExtractionConfig, LatexExtractionConfig, parse, verify
-
-        gold = parse(
-            f"${answer}$",
-            extraction_mode="first_match",
-            extraction_config=[LatexExtractionConfig(), ExprExtractionConfig()],
-        )
-        parsed = parse(
-            prediction,
-            extraction_mode="first_match",
-            extraction_config=[
-                LatexExtractionConfig(
-                    normalization_config=NormalizationConfig(
-                        nits=False,
-                        malformed_operators=False,
-                        basic_latex=True,
-                        equations=True,
-                        boxed="all",
-                        units=True,
-                    ),
-                    boxed_match_priority=0,
-                    try_extract_without_anchor=False,
-                ),
-                ExprExtractionConfig(),
-            ],
-        )
-        if gold and parsed:
-            return bool(verify(parsed, gold)), str(parsed), str(gold)
-    except Exception:
-        pass
-
-    numbers = re.findall(r"[-+]?\d+(?:\.\d+)?(?:/\d+)?", prediction.replace(",", ""))
-    parsed_text = numbers[-1] if numbers else prediction
-    return (
-        _fallback_normalize(parsed_text) == _fallback_normalize(answer),
-        parsed_text,
-        answer,
-    )
+def _score_prediction(
+    prediction: str,
+    answer: str,
+    dataset: str = "math500",
+) -> tuple[bool, str, str]:
+    """Backward-compatible wrapper around the pinned dataset scorer."""
+    return score_prediction(dataset, prediction, answer)
 
 
 def _configure_trace_paths(config: dict[str, Any], output_dir: Path, rank: int) -> None:
@@ -125,6 +84,7 @@ def _build_model(config: dict[str, Any]) -> SDARGapwithChatTemplate:
     os.environ["SDAR_DECODE_BACKEND"] = str(config["decode_backend"])
     os.environ["SDAR_PROMPT_BUCKET_SIZE"] = str(config["prompt_bucket_size"])
     os.environ["SDAR_REMASK_POLICY"] = str(config["remask_policy"])
+    os.environ["SDAR_REMASK_HEAD_MODE"] = str(config["remask_head_mode"])
     os.environ["SDAR_REMASK_BUDGET_RATIO"] = str(config["remask_budget_ratio"])
     os.environ["SDAR_MAX_REMASK_STEPS_PER_EXAMPLE"] = str(
         config["max_remask_steps_per_example"]
@@ -142,7 +102,7 @@ def _build_model(config: dict[str, Any]) -> SDARGapwithChatTemplate:
             "temperature": float(config["temperature"]),
             "top_k": int(config["top_k"]),
             "top_p": float(config["top_p"]),
-            "remasking_strategy": "low_confidence_dynamic",
+            "remasking_strategy": str(config["remasking_strategy"]),
             "confidence_threshold": float(config["confidence_threshold"]),
             "remask_threshold": float(config["remask_threshold"]),
             "remask_start_ratio": float(config["remask_start_ratio"]),
@@ -216,7 +176,12 @@ def main() -> int:
     maximum = config.get("max_samples")
     selected = all_records[start : start + int(maximum) if maximum is not None else None]
     indexed = list(enumerate(selected, start=start))
-    local_records = indexed[rank::world_size]
+    if str(config["shard_strategy"]) == "contiguous":
+        shard_size = math.ceil(len(indexed) / world_size)
+        shard_start = rank * shard_size
+        local_records = indexed[shard_start : shard_start + shard_size]
+    else:
+        local_records = indexed[rank::world_size]
 
     model = _build_model(config)
     batch_size = int(config["batch_size"])
@@ -227,7 +192,9 @@ def main() -> int:
         prompts = [problem + PROMPT_SUFFIX for problem, _ in prepared]
         outputs = model.generate(prompts, max_out_len=int(config["max_new_tokens"]))
         for (index, _), (problem, answer), prediction in zip(batch, prepared, outputs):
-            correct, parsed, parsed_gold = _score_prediction(prediction, answer)
+            correct, parsed, parsed_gold = _score_prediction(
+                prediction, answer, str(config["dataset"])
+            )
             predictions.append(
                 {
                     "index": index,

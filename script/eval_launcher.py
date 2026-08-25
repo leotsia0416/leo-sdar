@@ -26,14 +26,17 @@ RECIPE_ALIASES = {
     "gap": "remask",
     "no_remask": "base",
     "baseline": "base",
+    "math-500": "math500",
 }
 RECIPE_CONFIGS = {
     "remask": SCRIPT_DIR / "config" / "eval_remask.yaml",
     "base": SCRIPT_DIR / "config" / "eval_base.yaml",
+    "math500": SCRIPT_DIR / "config" / "eval_math500.yaml",
 }
 ROUTE_INVARIANTS = {
     "remask": {"backend": "hf", "use_remask": True, "decode_backend": "gap"},
     "base": {"backend": "hf", "use_remask": False, "decode_backend": "bd3"},
+    "math500": {"backend": "hf", "use_remask": True, "decode_backend": "gap"},
 }
 DATASET_PATHS = {
     "gsm8k": REPO_ROOT / "evaluation" / "local_data" / "gsm8k" / "test.jsonl",
@@ -42,8 +45,9 @@ DATASET_PATHS = {
 CORE_EVAL_FILES = (
     REPO_ROOT / "script" / "eval_launcher.py",
     REPO_ROOT / "evaluation" / "hf_evaluate.py",
-    REPO_ROOT / "evaluation" / "opencompass" / "opencompass" / "models" / "huggingface_bd3.py",
-    REPO_ROOT / "evaluation" / "opencompass" / "opencompass" / "models" / "huggingface_sdar_gap.py",
+    REPO_ROOT / "evaluation" / "scoring.py",
+    REPO_ROOT / "evaluation" / "sdar" / "decoding_bd3.py",
+    REPO_ROOT / "evaluation" / "sdar" / "decoding_gap.py",
 )
 
 
@@ -202,6 +206,8 @@ def _load_effective_config(args: argparse.Namespace) -> tuple[dict[str, Any], st
             raise ValueError(f"{integer_key} must be positive")
     if config.get("max_samples") is not None and int(config["max_samples"]) < 1:
         raise ValueError("max_samples must be null or a positive integer")
+    if config.get("shard_strategy") not in {"strided", "contiguous"}:
+        raise ValueError("shard_strategy must be 'strided' or 'contiguous'")
 
     run_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(config["run_name"])).strip("_")
     run_root = _resolve_path(config.pop("run_root"))
@@ -261,7 +267,10 @@ def _write_run_record(config: dict[str, Any], route: str, source: Path) -> Path:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate SDAR through the canonical Hugging Face path")
-    parser.add_argument("recipe", nargs="?", default="remask", help="remask, base, or a YAML path")
+    parser.add_argument(
+        "recipe", nargs="?", default="remask",
+        help="remask, base, math500, or a YAML path",
+    )
     parser.add_argument("--weights", help="Tensor checkpoint directory; executable code always comes from the repo")
     parser.add_argument("--output", help="Explicit output directory")
     parser.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE")
