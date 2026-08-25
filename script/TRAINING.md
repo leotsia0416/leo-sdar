@@ -70,10 +70,10 @@ The Python entry point can also consume a route YAML directly:
 - Each launched run records its effective config, code hashes, Git commit, and
   tracked source diff under `runs/train`.
 
-Old experiment scripts may continue through `script/helpers/training_impl.sh`,
-which is now only a compatibility shim. Non-`hard_math` legacy
-`TRAIN_PROFILE` branches must be converted to an explicit YAML recipe.
-
 Personal or temporary recipes belong under `script/config/local/` (or may use
 the suffix `.local.yaml`). Git ignores both locations so experiment-only YAML
 does not clutter the reproducible route list.
+
+One-off analysis, helper, and experiment-driver directories are intentionally
+kept outside Git. New reproducible behavior should be expressed as a small YAML
+recipe and launched through `training.sh`, not as another shell wrapper.

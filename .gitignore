@@ -207,6 +207,21 @@ training/local_data/
 evaluation/local_data/
 script/config/local/
 script/config/*.local.yaml
+
+# Local research workspace. Supported jobs use script/training.sh,
+# script/test_gap.sh, and versioned YAML recipes under script/config/.
+/scripts/
+/script/analysis/
+/script/experiments/
+/script/helpers/
+/script/tools/
+/script/debug_*.py
+/script/gap_regen_score_worker.py
+/configs/
+/data/remask/
+/generate_policy.py
+/remask_policy/
+/lmdeploy/
 training/smoke_ckpt/
 training/tune_ckpt/
 *.out
