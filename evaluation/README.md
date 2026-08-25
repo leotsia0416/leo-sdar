@@ -35,7 +35,8 @@ Submit from the repository root:
 sbatch script/test_gap.sh base
 sbatch script/test_gap.sh remask \
   --weights checkpoint/my-run/checkpoint-100
-sbatch script/test_gap.sh math500
+sbatch script/test_gap.sh          # defaults to math500
+sbatch script/test_gap.sh math500  # equivalent explicit form
 ```
 
 Evaluate the same tensor-only training checkpoint without remasking:
@@ -48,7 +49,8 @@ sbatch script/test_gap.sh base \
 The `remask` route's default `gap_head` policy requires trained
 `gap_remask_head` tensors. The launcher rejects an actual remask run against
 the untouched base model instead of silently evaluating a randomly initialized
-head.
+head. The no-argument route is therefore `math500`, whose trained checkpoint
+is downloaded by setup.
 
 The checked-in Slurm defaults request eight H200 GPUs. Adjust only the
 `#SBATCH` account, partition, resource, time, and log fields at the top of

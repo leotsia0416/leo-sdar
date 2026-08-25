@@ -143,7 +143,8 @@ def main():
             prefix, REPO_ROOT / "script" / "test_gap.sh"
         )
     )
-    print('  {} "{}" math500'.format(prefix, REPO_ROOT / "script" / "test_gap.sh"))
+    print('  {} "{}"'.format(prefix, REPO_ROOT / "script" / "test_gap.sh"))
+    print('    # defaults to math500 with the checkpoint downloaded by setup')
     return 0
 
 

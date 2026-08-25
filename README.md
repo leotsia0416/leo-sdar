@@ -180,12 +180,15 @@ sbatch script/test_gap.sh remask \
 sbatch script/test_gap.sh base \
   --weights checkpoint/my-run/checkpoint-100
 
-sbatch script/test_gap.sh math500
+sbatch script/test_gap.sh          # defaults to math500
+sbatch script/test_gap.sh math500  # equivalent explicit form
 ```
 
 The tensor-only checkpoint used by `math500` is published at
 [`NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking`](https://huggingface.co/NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking).
 `setup.py` downloads its pinned safetensors revision automatically.
+The no-argument `test_gap.sh` command therefore runs directly after setup;
+the generic `remask` route still requires `--weights` from a trained run.
 
 The `math500` route pins the original prompt, generation parameters, and MATH
 answer-extraction behavior. Common evaluation parameters are in

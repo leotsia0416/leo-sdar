@@ -34,6 +34,14 @@ class EvalLauncherTest(unittest.TestCase):
             with patch.dict(eval_launcher.DATASET_PATHS, paths, clear=True):
                 return eval_launcher._load_effective_config(args)
 
+    def test_default_route_uses_downloaded_math500_checkpoint(self):
+        args = eval_launcher._build_parser().parse_args([])
+        self.assertEqual(args.recipe, "math500")
+        config, route, _ = self._load(args)
+        self.assertEqual(route, "math500")
+        self.assertEqual(config["dataset"], "math500")
+        self.assertIn("checkpoint-450", config["model_weights_path"])
+
     def test_remask_route_is_hf_gap(self):
         config, route, _ = self._load(self._args("remask"))
         self.assertEqual(route, "remask")

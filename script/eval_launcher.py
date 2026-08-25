@@ -268,8 +268,8 @@ def _write_run_record(config: dict[str, Any], route: str, source: Path) -> Path:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate SDAR through the canonical Hugging Face path")
     parser.add_argument(
-        "recipe", nargs="?", default="remask",
-        help="remask, base, math500, or a YAML path",
+        "recipe", nargs="?", default="math500",
+        help="remask, base, math500 (default), or a YAML path",
     )
     parser.add_argument("--weights", help="Tensor checkpoint directory; executable code always comes from the repo")
     parser.add_argument("--output", help="Explicit output directory")
