@@ -39,14 +39,12 @@ RECIPE_ALIASES = {
     "separate": "separate_advantage",
     "two_advantage": "separate_advantage",
     "fixed_threshold": "legacy",
-    "default": "joint_vgr",
+    "default": "shared_advantage",
 }
 RECIPE_CONFIGS = {
     "shared_advantage": SCRIPT_DIR / "config" / "shared_advantage.yaml",
     "separate_advantage": SCRIPT_DIR / "config" / "separate_advantage.yaml",
     "legacy": SCRIPT_DIR / "config" / "legacy.yaml",
-    "joint_vgr": SCRIPT_DIR / "config" / "training.yaml",
-    "value_only": SCRIPT_DIR / "config" / "training_value_only.yaml",
 }
 
 # Operational keys are consumed here and must not reach HfArgumentParser.
@@ -283,9 +281,7 @@ def _validate_recipe(config: dict[str, Any], recipe: str) -> None:
 
 
 def _configure_schedule_environment(recipe: str, config_name: str) -> None:
-    if config_name in {"training_warmup_sft.yaml", "training_remask_head_warmup_sft.yaml"}:
-        defaults = ("", "", "")
-    elif recipe in {"legacy", "shared_advantage", "separate_advantage"} or config_name in {
+    if recipe in {"legacy", "shared_advantage", "separate_advantage"} or config_name in {
         "training_policy_fixed_threshold.yaml",
         "training_advantage.yaml",
     }:
@@ -308,7 +304,7 @@ def _configure_schedule_environment(recipe: str, config_name: str) -> None:
 
 
 def _load_effective_config(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any], str, Path]:
-    requested = args.recipe or os.getenv("TRAIN_RECIPE", "joint_vgr")
+    requested = args.recipe or os.getenv("TRAIN_RECIPE", "shared_advantage")
     requested = RECIPE_ALIASES.get(requested, requested)
     custom_config = os.getenv("TRAIN_CONFIG_FILE")
     if custom_config:
@@ -588,7 +584,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Launch SDAR training with canonical code and separately selected weights."
     )
-    parser.add_argument("recipe", nargs="?", help="legacy, shared_advantage, separate_advantage, joint_vgr, or YAML")
+    parser.add_argument(
+        "recipe",
+        nargs="?",
+        help="legacy, shared_advantage, separate_advantage, or a YAML path",
+    )
     parser.add_argument("--weights", help="Model weights directory. Its Python files are never executed.")
     parser.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--validate-only", action="store_true")

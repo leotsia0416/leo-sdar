@@ -11,8 +11,22 @@ from script import train_launcher
 
 
 class TrainLauncherTest(unittest.TestCase):
-    def _args(self, recipe: str, weights: str | None = None) -> argparse.Namespace:
+    def _args(self, recipe: str | None, weights: str | None = None) -> argparse.Namespace:
         return argparse.Namespace(recipe=recipe, weights=weights, overrides=[], validate_only=True)
+
+    def test_missing_recipe_defaults_to_shared_advantage(self):
+        with patch.dict(os.environ, {}, clear=True):
+            config, _, recipe, _ = train_launcher._load_effective_config(self._args(None))
+
+        self.assertEqual(recipe, "shared_advantage")
+        self.assertEqual(config["gap_grpo_advantage_mode"], "shared")
+
+    def test_removed_research_recipes_are_not_public_routes(self):
+        for recipe in ("joint_vgr", "value_only"):
+            with self.subTest(recipe=recipe):
+                with patch.dict(os.environ, {}, clear=True):
+                    with self.assertRaisesRegex(ValueError, "Unknown training recipe"):
+                        train_launcher._load_effective_config(self._args(recipe))
 
     def test_shared_recipe_uses_canonical_code_and_model_only_checkpoints(self):
         with patch.dict(os.environ, {}, clear=True):

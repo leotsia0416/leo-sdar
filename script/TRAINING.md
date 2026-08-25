@@ -26,15 +26,6 @@ sbatch script/training.sh shared_advantage
 sbatch script/training.sh separate_advantage
 ```
 
-The launcher also retains the existing research recipes below. They use the
-same canonical model implementation but are not part of the three-route
-advantage comparison:
-
-```bash
-sbatch script/training.sh joint_vgr
-sbatch script/training.sh value_only
-```
-
 Initialize from an existing model checkpoint with a fresh optimizer:
 
 ```bash
@@ -82,3 +73,7 @@ The Python entry point can also consume a route YAML directly:
 Old experiment scripts may continue through `script/helpers/training_impl.sh`,
 which is now only a compatibility shim. Non-`hard_math` legacy
 `TRAIN_PROFILE` branches must be converted to an explicit YAML recipe.
+
+Personal or temporary recipes belong under `script/config/local/` (or may use
+the suffix `.local.yaml`). Git ignores both locations so experiment-only YAML
+does not clutter the reproducible route list.

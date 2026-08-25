@@ -205,6 +205,8 @@ logs/
 checkpoint/
 training/local_data/
 evaluation/local_data/
+script/config/local/
+script/config/*.local.yaml
 training/smoke_ckpt/
 training/tune_ckpt/
 *.out
