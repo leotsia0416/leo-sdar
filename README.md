@@ -1,6 +1,6 @@
 # DRPO: SDAR-1.7B Training
 
-[![Hugging Face checkpoint](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-SDAR--1.7B%20MATH--500-FFD21E)](https://huggingface.co/NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking)
+[![Hugging Face checkpoint](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-DRPO%201.7B-FFD21E)](https://huggingface.co/NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking)
 
 This repository contains the code and configuration needed to reproduce our
 SDAR-1.7B training experiments. It intentionally focuses on training the
