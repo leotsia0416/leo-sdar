@@ -169,6 +169,10 @@ sbatch script/test_gap.sh base \
 sbatch script/test_gap.sh math500
 ```
 
+The tensor-only checkpoint used by `math500` is published at
+[`NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking`](https://huggingface.co/NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking).
+`setup.py` downloads its pinned safetensors revision automatically.
+
 The `math500` route pins the original prompt, generation parameters, and MATH
 answer-extraction behavior. Common evaluation parameters are in
 [`script/config/eval_hf.yaml`](script/config/eval_hf.yaml). One-off settings use

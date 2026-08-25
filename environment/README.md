@@ -25,6 +25,9 @@ and validates the training and Hugging Face evaluation routes before running
 the core tests. Model and dataset revisions are pinned in `prepare_assets.py`;
 repository model `.py` files are never downloaded or overwritten.
 
+The final checkpoint is hosted at
+[`NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking`](https://huggingface.co/NYCU-MLLab/Diffusion-Learning-via-Strategic-Denoising-and-Remasking).
+
 It creates `.venv-sdar` without modifying the older `.venv`. Activate it with:
 
 ```bash
