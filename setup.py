@@ -107,6 +107,7 @@ def validate_repository(env_python):
             "-m",
             "pytest",
             "-q",
+            REPO_ROOT / "script" / "tests" / "test_shell_entrypoints.py",
             REPO_ROOT / "script" / "tests" / "test_train_launcher.py",
             REPO_ROOT / "script" / "tests" / "test_eval_launcher.py",
             REPO_ROOT / "training" / "tests" / "test_gap_vgr.py",
@@ -131,13 +132,18 @@ def main():
 
     print("\nSDAR setup completed successfully.")
     print("Training environment: {}".format(TRAIN_ENV))
-    print("Submit a job, for example:")
-    print("  sbatch script/training.sh shared_advantage")
-    print("  sbatch script/training.sh separate_advantage")
-    print("  sbatch script/training.sh legacy")
-    print("  sbatch script/test_gap.sh base")
-    print("  sbatch script/test_gap.sh remask --weights checkpoint/RUN/checkpoint-N")
-    print("  sbatch script/test_gap.sh math500")
+    print("Submit from any directory, for example:")
+    prefix = 'sbatch --chdir="{}"'.format(REPO_ROOT)
+    print('  {} "{}" shared_advantage'.format(prefix, REPO_ROOT / "script" / "training.sh"))
+    print('  {} "{}" separate_advantage'.format(prefix, REPO_ROOT / "script" / "training.sh"))
+    print('  {} "{}" legacy'.format(prefix, REPO_ROOT / "script" / "training.sh"))
+    print('  {} "{}" base'.format(prefix, REPO_ROOT / "script" / "test_gap.sh"))
+    print(
+        '  {} "{}" remask --weights checkpoint/RUN/checkpoint-N'.format(
+            prefix, REPO_ROOT / "script" / "test_gap.sh"
+        )
+    )
+    print('  {} "{}" math500'.format(prefix, REPO_ROOT / "script" / "test_gap.sh"))
     return 0
 
 

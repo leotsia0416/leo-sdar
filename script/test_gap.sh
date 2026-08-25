@@ -11,20 +11,30 @@
 
 set -euo pipefail
 
-if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-  # Slurm runs a copied script from /var/spool, so BASH_SOURCE no longer
-  # points into the repository. Submission is intentionally from repo root.
-  REPO_ROOT="${SLURM_SUBMIT_DIR}"
+if [[ -n "${SDAR_REPO_ROOT:-}" ]]; then
+  REPO_ROOT="${SDAR_REPO_ROOT}"
+elif [[ -n "${SLURM_JOB_ID:-}" ]]; then
+  JOB_RECORD="$(scontrol show job -o "${SLURM_JOB_ID}")"
+  if [[ ! "${JOB_RECORD}" =~ (^|[[:space:]])Command=([^[:space:]]+) ]]; then
+    echo "Cannot resolve the submitted script from Slurm job ${SLURM_JOB_ID}." >&2
+    exit 2
+  fi
+  JOB_SCRIPT="${BASH_REMATCH[2]}"
+  [[ "${JOB_SCRIPT}" == /* ]] || JOB_SCRIPT="${SLURM_SUBMIT_DIR:-$PWD}/${JOB_SCRIPT}"
+  REPO_ROOT="$(cd -- "$(dirname -- "${JOB_SCRIPT}")/.." && pwd -P)"
 else
-  SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  REPO_ROOT="$(dirname -- "${SCRIPT_DIR}")"
+  REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 fi
 
 if [[ ! -f "${REPO_ROOT}/script/eval_launcher.py" ]]; then
-  echo "Submit from the repository root: sbatch script/test_gap.sh ROUTE" >&2
+  echo "Invalid SDAR repository: ${REPO_ROOT}" >&2
+  exit 2
+fi
+ENV_PYTHON="${REPO_ROOT}/.venv-sdar/bin/python"
+if [[ ! -x "${ENV_PYTHON}" ]]; then
+  echo "Missing ${ENV_PYTHON}; run: cd ${REPO_ROOT} && python3 setup.py" >&2
   exit 2
 fi
 
 cd "${REPO_ROOT}"
-source "${REPO_ROOT}/.venv-sdar/bin/activate"
-exec python "${REPO_ROOT}/script/eval_launcher.py" "$@"
+exec "${ENV_PYTHON}" "${REPO_ROOT}/script/eval_launcher.py" "$@"

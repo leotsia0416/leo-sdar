@@ -78,8 +78,20 @@ point. Its checked-in defaults request two nodes with eight H200 GPUs per node.
 Before using another cluster, edit the `#SBATCH` account, partition, node/GPU,
 time, log, and email fields at the top of that file.
 
-Run all commands below from the repository root. Relative paths in the launcher
-assume that working directory.
+The shell entry points locate the repository from the submitted script, change
+into its root, and invoke its `.venv-sdar/bin/python` directly. They therefore
+do not depend on Conda activation or on the caller's current directory.
+
+When submitting from another directory, also pass `--chdir` so Slurm resolves
+the relative `logs/...` paths in the `#SBATCH` header inside the repository:
+
+```bash
+REPO_ROOT=/path/to/DRPO
+sbatch --chdir="${REPO_ROOT}" "${REPO_ROOT}/script/training.sh" shared_advantage
+```
+
+The shorter commands below assume the current directory is the repository
+root.
 
 You can validate a route without starting distributed workers:
 

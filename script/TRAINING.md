@@ -5,12 +5,23 @@ code from `training/model/SDAR-1.7B-Chat`; a checkpoint supplied with
 `--weights` contributes tensors only.
 
 Create the pinned training environment once with `python3 setup.py`.
-`training.sh` activates `.venv-sdar` before starting the Python launcher.
+`training.sh` finds the repository, changes into it, and invokes its
+`.venv-sdar/bin/python` directly before starting the Python launcher. It does
+not depend on an activated Conda or virtual environment.
 
-`training.sh` contains only the Slurm resource request, environment activation,
-and one Python command. Submit it from the repository root. Its `#SBATCH`
-account, partition, GPU, time, and email values are cluster-specific and should
-be reviewed before use on another system.
+`training.sh` contains only the Slurm resource request and this small bootstrap.
+Its `#SBATCH` account, partition, GPU, time, and email values are
+cluster-specific and should be reviewed before use on another system.
+
+Submitting from the repository root is simplest. From any other directory,
+pass `--chdir` because Slurm interprets the relative `logs/...` output paths
+before the shell can change directories:
+
+```bash
+REPO_ROOT=/path/to/DRPO
+sbatch --chdir="${REPO_ROOT}" "${REPO_ROOT}/script/training.sh" shared_advantage
+```
+
 The three main routes are declared by small YAML files:
 
 - `config/shared_advantage.yaml`: one shared advantage for both actions.
